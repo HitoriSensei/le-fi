@@ -5,9 +5,10 @@
 #
 # Trigger: push a tag matching v* (e.g. `git tag v0.1.0 && git push origin v0.1.0`).
 #
-# Two jobs: create-release runs once and creates the Gitea release, then
-# build runs as a matrix and uploads one asset per platform to it. Splitting
-# these avoids every matrix leg racing to create the same release.
+# create-release runs once and creates the Gitea release, then build runs
+# as a matrix and uploads one asset per platform to it. Splitting these
+# avoids every matrix leg racing to create the same release. android adds
+# the APK.
 #
 # Requires a repo-level Actions variable REPO_SERVER_PUBLIC_URL set to
 # this repo's publicly reachable Gitea URL - gitea.server_url isn't used
@@ -147,6 +148,108 @@ jobs:
             -H "Authorization: token ${GITEA_TOKEN}" \
             -F "attachment=@${ASSET_PATH};type=application/zip" \
             "${SERVER}/api/v1/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${ASSET_NAME}"
+
+  # Android installs an update only when it's signed with the same key as
+  # the installed version, so the key has to be ours and never change. It's
+  # in two secrets: ANDROID_KEYSTORE (the keystore file in base64, with a
+  # key named "le-fi") and ANDROID_KEYSTORE_PASSWORD. Without them there's
+  # no APK in the release.
+  android:
+    needs: create-release
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /opt/android-sdk
+      NDK_VERSION: 28.2.13676358
+      VERSION: ${{ needs.create-release.outputs.version }}
+    steps:
+      - name: Check for the signing key
+        id: key
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          set -e
+          if [ -z "$ANDROID_KEYSTORE" ]; then
+            echo "ANDROID_KEYSTORE isn't set, skipping the APK"
+            exit 0
+          fi
+          printf %s "$ANDROID_KEYSTORE" | base64 -d > "$RUNNER_TEMP/le-fi.jks"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.key.outputs.found
+        uses: actions/checkout@v7
+
+      - name: Install Java
+        if: steps.key.outputs.found
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Go
+        if: steps.key.outputs.found
+        run: |
+          set -e
+          case "$(uname -m)" in
+            x86_64) GOARCH_HOST=amd64 ;;
+            *) echo "the Android NDK needs an x86_64 runner, this is $(uname -m)" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://go.dev/dl/go1.26.0.linux-${GOARCH_HOST}.tar.gz" -o /tmp/go.tar.gz
+          tar -C /usr/local -xzf /tmp/go.tar.gz
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+
+      - name: Install the Android SDK
+        if: steps.key.outputs.found
+        run: |
+          set -e
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip -o /tmp/tools.zip
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          unzip -q /tmp/tools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-37.1" "build-tools;36.0.0" "ndk;$NDK_VERSION" > /dev/null
+
+      - name: Cache Go and Gradle
+        if: steps.key.outputs.found
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: android-${{ hashFiles('go.sum', 'android/gradle/**') }}
+          restore-keys: |
+            android-
+
+      - name: Build
+        if: steps.key.outputs.found
+        env:
+          LEFI_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          LEFI_KEY_ALIAS: le-fi
+        run: |
+          set -e
+          export PATH="/usr/local/go/bin:$PATH"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export LEFI_KEYSTORE="$RUNNER_TEMP/le-fi.jks"
+          ./android/build-lib.sh
+          cd android
+          ./gradlew --no-daemon -PappVersion="$VERSION" assembleRelease
+
+      - name: Upload release asset
+        if: steps.key.outputs.found
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          SERVER: ${{ vars.REPO_SERVER_PUBLIC_URL }}
+          REPO: ${{ gitea.repository }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        run: |
+          set -e
+          curl -sf -X POST \
+            -H "Authorization: token ${GITEA_TOKEN}" \
+            -F "attachment=@android/app/build/outputs/apk/release/app-release.apk;type=application/vnd.android.package-archive" \
+            "${SERVER}/api/v1/repos/${REPO}/releases/${RELEASE_ID}/assets?name=le-fi-${VERSION}-android.apk"
 
   # The homebrew-le-fi tap lives only on GitHub (github.com/HitoriSensei/
   # homebrew-le-fi) - there's no Gitea copy to keep in sync, so this job

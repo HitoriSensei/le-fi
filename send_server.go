@@ -3,21 +3,13 @@ package main
 import (
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
-	"sync/atomic"
 	"syscall"
 	"time"
-)
 
-// sourceProvider opens a fresh, from-the-start reader over whatever's
-// being sent. Called once per GET attempt when retry is enabled, so a
-// failed attempt can be retried without needing to rewind a non-seekable
-// source. When retry is disabled (piped stdin), it's only ever called
-// once - see runSendServer's "retry" parameter.
-type sourceProvider func() (io.ReadCloser, error)
+	"le-fi/internal/core"
+)
 
 // runSendServer implements the GET-servable sending modes: brings up a
 // tunnel, waits for a GET, streams the source as the response body.
@@ -37,66 +29,15 @@ type sourceProvider func() (io.ReadCloser, error)
 // with that password (any username). A request that fails auth gets a 401
 // and is otherwise ignored: it doesn't count as an attempt (so it can't
 // use up piped stdin's single shot) and never ends the send.
-func runSendServer(filename string, size int64, provider sourceProvider, retry bool, password string) int {
+func runSendServer(filename string, size int64, provider core.SourceProvider, retry bool, password string) int {
 	ui, restore := silenceStderrKeepingCopy()
 	defer restore()
 
-	done := make(chan xferResult, 1)
-	prog := newProgress("sending")
-	var attempted atomic.Bool
+	prog := core.NewProgress("sending")
+	handler, done := core.NewSendHandler(filename, size, provider, retry, password, prog)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Le-Fi-Role", "sender")
-
-		if r.Method == http.MethodPost || r.Method == http.MethodPut {
-			http.Error(w, "this end is offering to SEND a file, not receive one\n", http.StatusNotAcceptable)
-			return
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "use GET\n", http.StatusMethodNotAllowed)
-			return
-		}
-		// Before anything below touches the transfer state: a failed
-		// login must leave the send exactly as it was.
-		if !checkBasicAuth(w, r, password) {
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-		if size >= 0 {
-			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-		}
-
-		if r.Method == http.MethodHead {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		if !retry && !attempted.CompareAndSwap(false, true) {
-			// Piped stdin, already consumed (or being consumed) by a
-			// previous request - nothing left to serve a second time.
-			http.Error(w, "already sent (or failed) and this source can't be retried\n", http.StatusConflict)
-			return
-		}
-
-		src, err := provider()
-		if err != nil {
-			http.Error(w, "error opening source\n", http.StatusInternalServerError)
-			return
-		}
-		defer src.Close()
-
-		prog.markActive()
-		counted := &countingWriter{w: w, p: prog}
-		n, err := io.Copy(counted, src)
-		done <- xferResult{bytes: n, err: err}
-	})
-
-	sess, err := startTunnel(ui, mux)
-	if err != nil {
-		fmt.Fprintln(ui, "error:", err)
+	sess := startTunnel(ui, handler)
+	if sess == nil {
 		return 1
 	}
 
@@ -105,20 +46,20 @@ func runSendServer(filename string, size int64, provider sourceProvider, retry b
 	if password != "" {
 		// -u without ":password" / --ask-password make curl and wget
 		// prompt for it, so the password isn't echoed here.
-		fmt.Fprintf(ui, "  curl -u %s -OJ %s\n", basicAuthUser, sess.url)
-		fmt.Fprintf(ui, "  wget --user=%s --ask-password --content-disposition %s\n", basicAuthUser, sess.url)
+		fmt.Fprintf(ui, "  curl -u %s -OJ %s\n", core.BasicAuthUser, sess.URL)
+		fmt.Fprintf(ui, "  wget --user=%s --ask-password --content-disposition %s\n", core.BasicAuthUser, sess.URL)
 	} else {
-		fmt.Fprintf(ui, "  curl -OJ %s\n", sess.url)
-		fmt.Fprintf(ui, "  wget --content-disposition %s\n", sess.url)
+		fmt.Fprintf(ui, "  curl -OJ %s\n", sess.URL)
+		fmt.Fprintf(ui, "  wget --content-disposition %s\n", sess.URL)
 	}
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "...or just open this link in a browser to download it directly:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  %s\n", sess.url)
+	fmt.Fprintf(ui, "  %s\n", sess.URL)
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "If the remote party also has this utility, they can receive with:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  le-fi %s > %s\n", sess.channel, filename)
+	fmt.Fprintf(ui, "  le-fi %s > %s\n", sess.Channel, filename)
 	fmt.Fprintln(ui)
 	if password != "" {
 		fmt.Fprintln(ui, "Password-protected: they'll be asked for the -p password, any username works.")
@@ -127,7 +68,7 @@ func runSendServer(filename string, size int64, provider sourceProvider, retry b
 	}
 	fmt.Fprintln(ui, "Channel name:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  %s\n", sess.channel)
+	fmt.Fprintf(ui, "  %s\n", sess.Channel)
 	fmt.Fprintln(ui)
 	if !retry {
 		fmt.Fprintln(ui, "Piped in from stdin: streamed directly, nothing buffered - a")
@@ -145,38 +86,43 @@ loop:
 	for {
 		select {
 		case res := <-done:
-			if res.err != nil {
+			if res.Err != nil {
 				if retry {
 					// Failed mid-transfer (dropped connection etc) - stay
 					// up and wait for a retry, per spec: this server only
 					// closes after a successful transfer.
-					prog.reset()
+					prog.Reset()
 					continue loop
 				}
 				stopSpinner()
 				printFinal(ui, "✗", "31", fmt.Sprintf(
 					"transfer failed after %s (%s sent): connection dropped: %v - no retry for piped input.",
-					formatDuration(prog.xferElapsed()), formatBytes(res.bytes), res.err))
-				sess.shutdown()
+					formatDuration(prog.XferElapsed()), formatBytes(res.Bytes), res.Err))
+				sess.Shutdown()
 				return 1
 			}
 			stopSpinner()
 			printFinal(ui, "✓", "32", fmt.Sprintf(
-				"Sent %s in %s.", formatBytes(res.bytes), formatDuration(prog.xferElapsed())))
+				"Sent %s in %s.", formatBytes(res.Bytes), formatDuration(prog.XferElapsed())))
 			break loop
+		case err := <-sess.Lost:
+			stopSpinner()
+			printFinal(ui, "✗", "31", fmt.Sprintf("tunnel closed after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
+			sess.Shutdown()
+			return 1
 		case <-sigCh:
 			stopSpinner()
 			phase := "waiting for a connection"
-			if prog.isActive() {
-				phase = fmt.Sprintf("sending (%s so far)", formatBytes(prog.bytes.Load()))
+			if prog.IsActive() {
+				phase = fmt.Sprintf("sending (%s so far)", formatBytes(prog.Bytes.Load()))
 			}
-			printFinal(ui, "✗", "33", fmt.Sprintf("cancelled after %s, %s.", formatDuration(time.Since(prog.waitStart)), phase))
-			sess.shutdown()
+			printFinal(ui, "✗", "33", fmt.Sprintf("cancelled after %s, %s.", formatDuration(time.Since(prog.WaitStart)), phase))
+			sess.Shutdown()
 			return 1
 		}
 	}
 
-	sess.shutdown()
+	sess.Shutdown()
 	return exitCode
 }
 
@@ -215,13 +161,13 @@ func runSendFromFile(path, password string) int {
 // so this works for a directory of any size with nothing buffered to
 // disk or memory) and sent as that single file.
 func runSendFromDirectory(path, password string) int {
-	base := dirBaseName(path)
+	base := core.DirBaseName(path)
 	filename := base + ".tar.gz"
 
 	provider := func() (io.ReadCloser, error) {
 		pr, pw := io.Pipe()
 		go func() {
-			err := streamTarGz(pw, path)
+			err := core.StreamTarGz(pw, path)
 			_ = pw.CloseWithError(err)
 		}()
 		return pr, nil

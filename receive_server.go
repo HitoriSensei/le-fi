@@ -2,14 +2,13 @@ package main
 
 import (
 	"fmt"
-	"hash/crc32"
 	"io"
-	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
+
+	"le-fi/internal/core"
 )
 
 // runReceiveServer implements `le-fi > out.bin`: brings up a tunnel, then
@@ -29,77 +28,19 @@ func runReceiveServer(password string) int {
 	defer restore()
 
 	identity := localIdentity()
-	pageBytes, err := renderUploadPage(identity)
+	pageBytes, err := core.RenderUploadPage(identity)
 	if err != nil {
 		fmt.Fprintln(ui, "error rendering upload page:", err)
 		return 1
 	}
 
-	receivedOnce := false
-	done := make(chan xferResult, 1)
-	prog := newProgress("receiving")
+	prog := core.NewProgress("receiving")
+	handler, done := core.NewReceiveHandler(pageBytes, func(string) (io.Writer, error) {
+		return os.Stdout, nil
+	}, password, prog)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Le-Fi-Role", "receiver")
-
-		// Before receivedOnce is touched: a failed login must leave the
-		// receive exactly as it was.
-		if !checkBasicAuth(w, r, password) {
-			return
-		}
-
-		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			if r.Method == http.MethodGet {
-				_, _ = w.Write(pageBytes)
-			}
-			return
-		}
-
-		if receivedOnce {
-			http.Error(w, "already received a file, refusing further uploads\n", http.StatusConflict)
-			return
-		}
-		if r.Method != http.MethodPut && r.Method != http.MethodPost {
-			http.Error(w, "use PUT or POST\n", http.StatusMethodNotAllowed)
-			return
-		}
-		receivedOnce = true
-		prog.markActive()
-
-		crc := crc32.NewIEEE()
-		teed := io.TeeReader(r.Body, crc)            // feeds crc as bytes are read
-		counted := &countingReader{r: teed, p: prog} // updates live progress
-		n, err := io.Copy(os.Stdout, counted)
-		if err != nil {
-			http.Error(w, "error\n", http.StatusInternalServerError)
-			done <- xferResult{bytes: n, err: err}
-			return
-		}
-
-		// r.Trailer is only populated once the body has been fully
-		// consumed - which io.Copy just did above. A missing trailer
-		// means the sender was curl/wget/a browser, not this utility, so
-		// no checksum was ever offered and none can be verified.
-		expected := r.Trailer.Get(crc32TrailerHeader)
-		computed := fmt.Sprintf("%08x", crc.Sum32())
-
-		if expected != "" && !strings.EqualFold(expected, computed) {
-			http.Error(w, fmt.Sprintf("checksum mismatch: expected %s, got %s\n", expected, computed), http.StatusUnprocessableEntity)
-			done <- xferResult{bytes: n, crcChecked: true, crcOK: false, expected: expected, computed: computed}
-			return
-		}
-
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-		done <- xferResult{bytes: n, crcChecked: expected != "", crcOK: true, expected: expected, computed: computed}
-	})
-
-	sess, err := startTunnel(ui, mux)
-	if err != nil {
-		fmt.Fprintln(ui, "error:", err)
+	sess := startTunnel(ui, handler)
+	if sess == nil {
 		return 1
 	}
 
@@ -108,20 +49,20 @@ func runReceiveServer(password string) int {
 	if password != "" {
 		// Without the password on the command line, curl and wget ask
 		// for it, so it isn't shown here.
-		fmt.Fprintf(ui, "  curl -u %s -T - %s < file_to_be_send.bin\n", basicAuthUser, sess.url)
-		fmt.Fprintf(ui, "  wget --user=%s --ask-password --method=PUT --body-file=file_to_be_send.bin %s -O -\n", basicAuthUser, sess.url)
+		fmt.Fprintf(ui, "  curl -u %s -T - %s < file_to_be_send.bin\n", core.BasicAuthUser, sess.URL)
+		fmt.Fprintf(ui, "  wget --user=%s --ask-password --method=PUT --body-file=file_to_be_send.bin %s -O -\n", core.BasicAuthUser, sess.URL)
 	} else {
-		fmt.Fprintf(ui, "  curl -T - %s < file_to_be_send.bin\n", sess.url)
-		fmt.Fprintf(ui, "  wget --method=PUT --body-file=file_to_be_send.bin %s -O -\n", sess.url)
+		fmt.Fprintf(ui, "  curl -T - %s < file_to_be_send.bin\n", sess.URL)
+		fmt.Fprintf(ui, "  wget --method=PUT --body-file=file_to_be_send.bin %s -O -\n", sess.URL)
 	}
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "...or just open this link in a browser and drop the file on the page:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  %s\n", sess.url)
+	fmt.Fprintf(ui, "  %s\n", sess.URL)
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "If the remote party also has this utility, they can send with:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  le-fi %s < file_to_be_send.bin\n", sess.channel)
+	fmt.Fprintf(ui, "  le-fi %s < file_to_be_send.bin\n", sess.Channel)
 	fmt.Fprintln(ui)
 	if password != "" {
 		fmt.Fprintln(ui, "Password-protected: they'll be asked for the -p password, any username works.")
@@ -130,7 +71,7 @@ func runReceiveServer(password string) int {
 	}
 	fmt.Fprintln(ui, "Channel name:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  %s\n", sess.channel)
+	fmt.Fprintf(ui, "  %s\n", sess.Channel)
 	fmt.Fprintln(ui)
 
 	sigCh := make(chan os.Signal, 1)
@@ -143,36 +84,41 @@ func runReceiveServer(password string) int {
 	case res := <-done:
 		stopSpinner()
 		switch {
-		case res.err != nil:
+		case res.Err != nil:
 			printFinal(ui, "✗", "31", fmt.Sprintf(
 				"transfer failed after %s (%s received): connection dropped: %v",
-				formatDuration(prog.xferElapsed()), formatBytes(res.bytes), res.err))
+				formatDuration(prog.XferElapsed()), formatBytes(res.Bytes), res.Err))
 			exitCode = 1
-		case res.crcChecked && !res.crcOK:
+		case res.CRCChecked && !res.CRCOK:
 			printFinal(ui, "✗", "31", fmt.Sprintf(
 				"CHECKSUM MISMATCH after %s, %s received (expected crc32 %s, got %s) - data may be corrupted",
-				formatDuration(prog.xferElapsed()), formatBytes(res.bytes), res.expected, res.computed))
+				formatDuration(prog.XferElapsed()), formatBytes(res.Bytes), res.Expected, res.Computed))
 			exitCode = 1
-		case res.crcChecked:
+		case res.CRCChecked:
 			printFinal(ui, "✓", "32", fmt.Sprintf(
 				"Received %s in %s - checksum verified (crc32 %s).",
-				formatBytes(res.bytes), formatDuration(prog.xferElapsed()), res.computed))
+				formatBytes(res.Bytes), formatDuration(prog.XferElapsed()), res.Computed))
 		default:
 			printFinal(ui, "✓", "32", fmt.Sprintf(
 				"Received %s in %s. (no checksum to verify - sender likely used curl/wget/a browser)",
-				formatBytes(res.bytes), formatDuration(prog.xferElapsed())))
+				formatBytes(res.Bytes), formatDuration(prog.XferElapsed())))
 		}
+	case err := <-sess.Lost:
+		stopSpinner()
+		printFinal(ui, "✗", "31", fmt.Sprintf("tunnel closed after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
+		sess.Shutdown()
+		return 1
 	case <-sigCh:
 		stopSpinner()
 		phase := "waiting for a connection"
-		if prog.isActive() {
-			phase = fmt.Sprintf("receiving (%s so far)", formatBytes(prog.bytes.Load()))
+		if prog.IsActive() {
+			phase = fmt.Sprintf("receiving (%s so far)", formatBytes(prog.Bytes.Load()))
 		}
-		printFinal(ui, "✗", "33", fmt.Sprintf("cancelled after %s, %s.", formatDuration(time.Since(prog.waitStart)), phase))
-		sess.shutdown()
+		printFinal(ui, "✗", "33", fmt.Sprintf("cancelled after %s, %s.", formatDuration(time.Since(prog.WaitStart)), phase))
+		sess.Shutdown()
 		return 1
 	}
 
-	sess.shutdown()
+	sess.Shutdown()
 	return exitCode
 }

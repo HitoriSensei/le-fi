@@ -1,22 +1,25 @@
-package main
+package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
-	"regexp"
 	"strconv"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/urfave/cli/v2"
 
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/cliutil"
 	"github.com/cloudflare/cloudflared/cmd/cloudflared/tunnel"
 )
 
-var tunnelHostnameRe = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.com)`)
+// testTunnelArgs point cloudflared at a fake Cloudflare in tests.
+var testTunnelArgs []string
 
 // ---------------------------------------------------------------------
 // Env-var driven config: lets both ends bypass Cloudflare entirely and
@@ -26,12 +29,12 @@ var tunnelHostnameRe = regexp.MustCompile(`https://([a-z0-9-]+\.trycloudflare\.c
 // ---------------------------------------------------------------------
 
 const (
-	envLocalMode = "LEFI_LOCAL" // any non-empty value: skip the tunnel, use plain HTTP on localhost
+	EnvLocalMode = "LEFI_LOCAL" // any non-empty value: skip the tunnel, use plain HTTP on localhost
 	envPort      = "LEFI_PORT"  // bind this exact local port instead of a random one
 )
 
-func localModeEnabled() bool {
-	return os.Getenv(envLocalMode) != ""
+func LocalModeEnabled() bool {
+	return os.Getenv(EnvLocalMode) != ""
 }
 
 // cloudflaredEnvVars is every environment variable name cloudflared's own
@@ -88,32 +91,39 @@ func clearCloudflaredEnv() {
 	}
 }
 
-// targetURL builds the address a client should hit, given the single
+// TargetURL builds the address a client should hit, given the single
 // channel argument. In local mode "target" is a plain host:port and the
 // URL is unencrypted http; normally it's a trycloudflare.com channel name
 // over https.
-func targetURL(target string) string {
-	if localModeEnabled() {
+func TargetURL(target string) string {
+	if LocalModeEnabled() {
 		return fmt.Sprintf("http://%s/", target)
 	}
 	return fmt.Sprintf("https://%s.trycloudflare.com/", target)
 }
 
-// tunnelSession represents a live local HTTP server plus (unless in local
+// Session represents a live local HTTP server plus (unless in local
 // mode) a Cloudflare Quick Tunnel exposing it.
-type tunnelSession struct {
-	channel    string
-	url        string
-	localPort  int
-	srv        *http.Server
-	cancel     context.CancelFunc
-	tunnelErrC chan error
+type Session struct {
+	Channel   string
+	URL       string
+	localPort int
+	srv       *http.Server
+	cancel    context.CancelFunc
+	stopped   chan struct{} // closed when the tunnel goroutine exits
+
+	// Lost gets the error when the tunnel dies on its own. It's nil, so
+	// never ready, in local mode.
+	Lost <-chan error
 }
 
-// startTunnel binds a local listener, serves handler on it, and brings up
+// StartTunnel binds a local listener, serves handler on it, and brings up
 // either a real Cloudflare Quick Tunnel or (LEFI_LOCAL) a plain localhost
-// endpoint. Blocks until a channel/URL is ready (or setup fails).
-func startTunnel(ui *os.File, handler http.Handler) (*tunnelSession, error) {
+// endpoint. Blocks until a channel/URL is ready, setup fails or ctx is done.
+// ctx covers only the setup, a running session is ended with Shutdown.
+// waiting is called, unless it's nil, when the tunnel is connected but
+// Cloudflare hasn't added its address to DNS yet, which can take minutes.
+func StartTunnel(ctx context.Context, ui io.Writer, waiting func(), handler http.Handler) (*Session, error) {
 	bindPort := 0
 	if p := os.Getenv(envPort); p != "" {
 		v, perr := strconv.Atoi(p)
@@ -133,24 +143,51 @@ func startTunnel(ui *os.File, handler http.Handler) (*tunnelSession, error) {
 	srv := &http.Server{Handler: handler}
 	go srv.Serve(ln)
 
-	sess := &tunnelSession{localPort: localPort, srv: srv}
+	sess := &Session{localPort: localPort, srv: srv}
 
-	if localModeEnabled() {
-		sess.tunnelErrC = make(chan error)
-		close(sess.tunnelErrC) // nothing to wait for; reading it returns immediately
+	if LocalModeEnabled() {
+		sess.stopped = make(chan struct{})
+		close(sess.stopped) // nothing to wait for; reading it returns immediately
 		sess.cancel = func() {}
-		sess.channel = fmt.Sprintf("127.0.0.1:%d", localPort)
-		sess.url = "http://" + sess.channel + "/"
-		fmt.Fprintf(ui, "Local mode active (%s set) - no Cloudflare tunnel, listening on %s.\n", envLocalMode, sess.channel)
+		sess.Channel = fmt.Sprintf("127.0.0.1:%d", localPort)
+		sess.URL = "http://" + sess.Channel + "/"
+		fmt.Fprintf(ui, "Local mode active (%s set) - no Cloudflare tunnel, listening on %s.\n", EnvLocalMode, sess.Channel)
 		fmt.Fprintln(ui)
 		return sess, nil
 	}
 
-	logPath, err := os.CreateTemp("", "le-fi-*.log")
-	if err != nil {
-		return nil, fmt.Errorf("creating temp logfile: %w", err)
+	hostname, err := sess.connect(ctx, "quic", udpTimeout)
+	if errors.Is(err, errConnectTimeout) {
+		// Some networks block UDP. cloudflared uses only QUIC for quick
+		// tunnels by default and keeps retrying it forever, so let's
+		// switch to TCP ourselves.
+		sess.cancel()
+		hostname, err = sess.connect(ctx, "http2", tcpTimeout)
 	}
-	logPath.Close()
+	if err == nil {
+		err = waitForDNS(ctx, hostname, sess.Lost, waiting)
+	}
+	if err != nil {
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+		_ = srv.Close()
+		return nil, err
+	}
+	sess.Channel = hostname[:len(hostname)-len(".trycloudflare.com")]
+	sess.URL = "https://" + hostname + "/"
+	fmt.Fprintln(ui, "Tunnel is up (no account, no port forwarding - works through any NAT).")
+	fmt.Fprintln(ui)
+	return sess, nil
+}
+
+// connect starts a tunnel to the local server and returns its hostname once
+// the tunnel is connected to Cloudflare. timeout is for the connection.
+func (s *Session) connect(ctx context.Context, protocol string, timeout time.Duration) (string, error) {
+	log, err := newTunnelLog(ctx)
+	if err != nil {
+		return "", err
+	}
 
 	// Isolate from any existing cloudflared setup on this machine. We're
 	// running cloudflared's own code in-process, sharing this same OS
@@ -160,6 +197,13 @@ func startTunnel(ui *os.File, handler http.Handler) (*tunnelSession, error) {
 	// what's supposed to be an anonymous, account-free quick tunnel.
 	clearCloudflaredEnv()
 
+	// cloudflared registers its metrics in the default registry on every
+	// start and panics on duplicates. The Android app starts many tunnels
+	// in one process, so let's give each its own registry.
+	registry := prometheus.NewRegistry()
+	prometheus.DefaultRegisterer = registry
+	prometheus.DefaultGatherer = registry
+
 	bInfo := cliutil.GetBuildInfo("", "le-fi")
 	graceShutdownC := make(chan struct{})
 	tunnel.Init(bInfo, graceShutdownC)
@@ -167,22 +211,29 @@ func startTunnel(ui *os.File, handler http.Handler) (*tunnelSession, error) {
 	app := &cli.App{
 		Name:     "cloudflared",
 		Commands: tunnel.Commands(),
+		// The default handler ends the whole process, let's get the error
+		// back from RunContext instead.
+		ExitErrHandler: func(*cli.Context, error) {},
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	sess.cancel = func() {
+	tunnelCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = func() {
 		cancel()
-		os.Remove(logPath.Name())
+		os.Remove(log.Name())
 	}
 
 	tunnelErrC := make(chan error, 1)
-	sess.tunnelErrC = tunnelErrC
+	s.Lost = tunnelErrC
+	s.stopped = make(chan struct{})
+	previousTunnel = s.stopped
 	go func() {
-		tunnelErrC <- app.RunContext(ctx, []string{
+		defer close(s.stopped)
+		tunnelErrC <- app.RunContext(tunnelCtx, append([]string{
 			"cloudflared", "tunnel",
-			"--url", fmt.Sprintf("http://127.0.0.1:%d", localPort),
+			"--url", fmt.Sprintf("http://127.0.0.1:%d", s.localPort),
 			"--no-autoupdate",
-			"--logfile", logPath.Name(),
+			"--protocol", protocol,
+			"--logfile", log.Name(),
 			// cloudflared's own docs warn the metrics listener can bind
 			// to all interfaces "when running from a virtual
 			// environment" - pin it to localhost explicitly rather
@@ -200,49 +251,65 @@ func startTunnel(ui *os.File, handler http.Handler) (*tunnelSession, error) {
 			// values here override that auto-discovery outright.
 			"--config", "",
 			"--origincert", "",
-		})
+		}, testTunnelArgs...))
 	}()
 
-	hostname, err := waitForTunnelHostname(logPath.Name(), tunnelErrC, 20*time.Second)
+	hostname, err := log.waitFor(ctx, tunnelHostnameRe, tunnelErrC, hostnameTimeout)
 	if err != nil {
-		sess.cancel()
-		return nil, err
+		return "", err
 	}
-	sess.channel = hostname[:len(hostname)-len(".trycloudflare.com")]
-	sess.url = "https://" + hostname + "/"
-	fmt.Fprintln(ui, "Tunnel is up (no account, no port forwarding - works through any NAT).")
-	fmt.Fprintln(ui)
-	return sess, nil
+	// The hostname doesn't exist in DNS until the tunnel is connected, and
+	// whoever looks it up too early can get "not found" cached.
+	_, err = log.waitFor(ctx, tunnelConnectedRe, tunnelErrC, timeout)
+	return hostname, err
 }
 
-// shutdown tears the session down: gives any in-flight HTTP response a
+// cloudflaredMetrics is the registry cloudflared's package-level metrics
+// ended up in, before StartTunnel swaps the default one.
+var cloudflaredMetrics = prometheus.DefaultGatherer
+
+const (
+	concurrentRequestsMetric = "cloudflared_tunnel_concurrent_requests_per_tunnel"
+	drainTimeout             = time.Minute
+)
+
+// Drain waits until cloudflared has passed on everything the handler wrote.
+// The handler returns when the data is in the socket buffers, which can be a
+// few MB, and on a slow mobile uplink Shutdown would cut that off.
+func (s *Session) Drain(ctx context.Context) error {
+	deadline := time.Now().Add(drainTimeout)
+	for concurrentRequests() > 0 && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func concurrentRequests() float64 {
+	families, err := cloudflaredMetrics.Gather()
+	if err != nil {
+		return 0
+	}
+	for _, f := range families {
+		if f.GetName() == concurrentRequestsMetric && len(f.GetMetric()) > 0 {
+			return f.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	return 0
+}
+
+// Shutdown tears the session down: gives any in-flight HTTP response a
 // moment to flush, cancels the tunnel (a no-op in local mode), closes the
 // local server, and waits (briefly) for the tunnel goroutine to exit.
-func (s *tunnelSession) shutdown() {
+func (s *Session) Shutdown() {
 	time.Sleep(300 * time.Millisecond)
 	s.cancel()
 	_ = s.srv.Close()
 	select {
-	case <-s.tunnelErrC:
+	case <-s.stopped:
 	case <-time.After(3 * time.Second):
 	}
-}
-
-func waitForTunnelHostname(logPath string, tunnelErrC chan error, timeout time.Duration) (string, error) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-tunnelErrC:
-			return "", fmt.Errorf("cloudflared tunnel exited early: %w", err)
-		default:
-		}
-		data, err := os.ReadFile(logPath)
-		if err == nil {
-			if m := tunnelHostnameRe.FindStringSubmatch(string(data)); m != nil {
-				return m[1], nil
-			}
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	return "", fmt.Errorf("timed out waiting for a tunnel hostname")
 }

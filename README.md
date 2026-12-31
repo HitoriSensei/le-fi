@@ -28,6 +28,12 @@ brew install le-fi
 Or grab the `darwin-amd64`/`darwin-arm64` zip from Releases and clear the
 quarantine flag before using it: `xattr -d com.apple.quarantine le-fi`.
 
+### Android
+
+Grab `le-fi-<tag>-android.apk` from
+[Releases](https://git.piesekpokojowy.uk/Hitori/le-fi/releases). Needs
+Android 10 or newer.
+
 ## Build
 
 ```bash
@@ -172,6 +178,27 @@ Did you mean: le-fi <channel-name> > out.bin
 The tool exits automatically once a transfer is fully resolved, and tears
 down the tunnel cleanly (no lingering processes).
 
+## Android app
+
+The app sends and receives the same way as the command line version, and
+the two work with each other.
+
+To send, choose files or a folder, or share them to le-fi from another
+app. "Create a link" shows the link as a QR code, so the other side can
+just scan it with their camera, no le-fi needed. A single file is sent as it
+is, a folder or more than one file goes as a `.tar.gz`.
+
+To receive, scan a QR code or type the channel name from the other side.
+"Create a link to receive" works like `le-fi > out.bin`: the link opens the
+drop zone, and shows up as a QR code too. Received files are saved to
+Downloads.
+
+"Send to a channel" sends to someone who is already waiting with
+`le-fi > out.bin`.
+
+Transfers keep running with the app in the background, one at a time.
+Android 15 and newer limits this to 6h a day.
+
 ## Testing
 
 ```bash
@@ -199,6 +226,29 @@ never gets linked into the shipped binary.
 push to `main`, then builds the actual release-flagged binary
 (`CGO_ENABLED=0 -trimpath -ldflags="-s -w"`) and re-runs the whole suite
 against that real artifact via `LEFI_TEST_BIN=<path> go test ./...`.
+
+The Android app has its own tests, which need a device or an emulator:
+
+```bash
+cd android && ./gradlew connectedDebugAndroidTest
+```
+
+## Building the Android app
+
+Needs Go, a JDK (17 or newer) and the Android SDK with NDK 28.2.13676358,
+with `ANDROID_HOME` pointing at the SDK.
+
+```bash
+./android/build-lib.sh
+cd android && ./gradlew assembleDebug
+```
+
+`build-lib.sh` builds the Go code into `android/app/libs/lefi.aar` with
+gomobile, for ARM phones by default. For an x86_64 emulator, run
+`./android/build-lib.sh android/amd64`.
+
+The app and the command line version share `internal/core`, and `mobile` is
+the part of it that the app can call.
 
 ## macOS
 
@@ -230,6 +280,23 @@ each as its own release asset:
 - `le-fi-<tag>-darwin-arm64.zip`
 
 Each zip contains the binary plus `USER_GUIDE.txt`.
+
+It also adds `le-fi-<tag>-android.apk`, when the repo has these Actions
+secrets:
+
+- `ANDROID_KEYSTORE` - a keystore file in base64, with a key named `le-fi`
+- `ANDROID_KEYSTORE_PASSWORD` - its password
+
+This makes a new one:
+
+```bash
+keytool -genkeypair -keystore le-fi.jks -alias le-fi -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=le-fi"
+base64 -w0 le-fi.jks
+```
+
+**Keep a copy of the keystore and its password.** Android installs an update
+only when it's signed with the same key, so without it everyone would have to
+uninstall the app first.
 
 The build step downloads Go 1.26 directly (cloudflared's go.mod requires
 it) and caches `~/go/pkg/mod` / `~/.cache/go-build` per platform via
@@ -264,9 +331,9 @@ None, by design.
   not something to leave running unattended.
 - The `-p` password is a command line argument, so other users on the
   same machine can see it in `ps` while le-fi runs.
-- The freshly-printed `trycloudflare.com` URL can take a few seconds to
-  become reachable on Cloudflare's edge. If the very first send attempt
-  gets a 530/1033 error, just retry — it clears up quickly.
+- The link is printed once its address exists in DNS. Cloudflare can take
+  minutes to add it, and a restart gets a new address and starts the wait
+  over.
 - IPv4 only, Unix-only (uses `golang.org/x/sys/unix.Dup2` to silence
   cloudflared's hardcoded-on console logging while keeping the tool's own
   status output clean — no Windows equivalent wired up yet). Note this had

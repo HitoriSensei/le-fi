@@ -1,36 +1,16 @@
 package main
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
+	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"strings"
 
 	"golang.org/x/term"
+
+	"le-fi/internal/core"
 )
-
-// ---------------------------------------------------------------------
-// Optional password protection for the sending side (`-p <password>`).
-//
-// The sender answers every GET/HEAD with an HTTP basic auth challenge
-// until the right password comes in. Any username is accepted - only the
-// password is checked - so a browser's login prompt, `curl -u`, `wget
-// --user` and another le-fi all work the same way.
-//
-// A wrong (or missing) password is just a 401 for that one request: it
-// never counts as a transfer attempt and never ends the send, so the
-// other side can keep trying for as long as the sender stays up.
-// ---------------------------------------------------------------------
-
-// basicAuthRealm is shown by browsers in their login prompt.
-const basicAuthRealm = "le-fi"
-
-// basicAuthUser is the username le-fi itself sends, and the one shown in
-// the curl/wget hints. The server accepts any username.
-const basicAuthUser = "le-fi"
 
 // errNoPasswordValue is returned when -p is the last argument.
 var errNoPasswordValue = errors.New("-p needs a password after it, e.g. 'le-fi file.txt -p hunter2'")
@@ -59,31 +39,6 @@ func extractPassword(args []string) (rest []string, password string, set bool, e
 		return nil, "", false, errors.New("the password given with -p can't be empty")
 	}
 	return rest, password, set, nil
-}
-
-// passwordMatches compares in constant time. Both sides are hashed first
-// so the comparison doesn't leak the password's length either.
-func passwordMatches(got, want string) bool {
-	g := sha256.Sum256([]byte(got))
-	w := sha256.Sum256([]byte(want))
-	return subtle.ConstantTimeCompare(g[:], w[:]) == 1
-}
-
-// checkBasicAuth returns true when no password is configured, or when the
-// request carries basic auth with the right password (any username).
-// Otherwise it writes a 401 challenge and returns false. The caller must
-// return straight away without touching any transfer state, so a failed
-// attempt never affects the send.
-func checkBasicAuth(w http.ResponseWriter, r *http.Request, password string) bool {
-	if password == "" {
-		return true
-	}
-	if _, got, ok := r.BasicAuth(); ok && passwordMatches(got, password) {
-		return true
-	}
-	w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Basic realm=%q, charset="UTF-8"`, basicAuthRealm))
-	http.Error(w, "this file is password-protected\n", http.StatusUnauthorized)
-	return false
 }
 
 // promptPassword asks for a password on the controlling terminal, with
@@ -128,21 +83,12 @@ const maxPasswordPrompts = 3
 func resolvePassword(url, password, wantRole, usage string) (string, bool) {
 	fromFlag := password != ""
 	for prompts := 0; ; {
-		req, err := http.NewRequest(http.MethodHead, url, nil)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "error building request:", err)
-			return "", false
-		}
-		if password != "" {
-			req.SetBasicAuth(basicAuthUser, password)
-		}
-		resp, err := http.DefaultClient.Do(req)
+		role, unauthorized, err := core.Probe(context.Background(), url, password)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error connecting:", err)
 			return "", false
 		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Le-Fi-Role") != wantRole {
+		if !unauthorized || role != wantRole {
 			return password, true
 		}
 

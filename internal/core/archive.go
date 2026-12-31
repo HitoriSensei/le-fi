@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"archive/tar"
@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 )
 
-// streamTarGz walks dir and writes a gzip-compressed tar archive of its
+// StreamTarGz walks dir and writes a gzip-compressed tar archive of its
 // contents to w. Fully streamed: gzip.Writer and tar.Writer both write
 // through to w as they go, so this works for a directory of any size
 // without buffering the archive anywhere.
-func streamTarGz(w io.Writer, dir string) error {
+func StreamTarGz(w io.Writer, dir string) error {
 	gzw := gzip.NewWriter(w)
 	tw := tar.NewWriter(gzw)
 
@@ -73,10 +73,10 @@ func copyFileInto(dst io.Writer, path string) error {
 	return err
 }
 
-// dirBaseName returns the name to use for a directory being archived,
+// DirBaseName returns the name to use for a directory being archived,
 // stripping any trailing slash first ("photos/" and "photos" both give
 // "photos").
-func dirBaseName(path string) string {
+func DirBaseName(path string) string {
 	clean := filepath.Clean(path)
 	base := filepath.Base(clean)
 	if base == "." || base == "/" {

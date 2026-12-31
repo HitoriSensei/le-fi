@@ -9,6 +9,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/term"
 )
@@ -79,7 +80,7 @@ func dispatchOneArg(arg string, stdinPiped, stdoutPiped bool, password string) i
 	case stdoutPiped:
 		return runClientReceive(channel, password)
 	case stdinPiped:
-		return runClientSend(channel, os.Stdin, password)
+		return runClientSend(channel, os.Stdin, "", password)
 	default:
 		fmt.Fprintf(os.Stderr, "error: %q isn't a file or directory here, and no direction was given.\n", arg)
 		fmt.Fprintf(os.Stderr, "Use 'le-fi %s > out' to receive from that channel, or 'le-fi %s < file' to send to it.\n", arg, arg)
@@ -95,7 +96,7 @@ func dispatchTwoArgs(channel, path, password string) int {
 		return 1
 	}
 	defer f.Close()
-	return runClientSend(channel, f, password)
+	return runClientSend(channel, f, filepath.Base(path), password)
 }
 
 func printHelp() {

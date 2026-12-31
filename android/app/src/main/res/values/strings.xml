@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">le-fi</string>
+    <string name="share_label">Send with le-fi</string>
+
+    <string name="send">Send</string>
+    <string name="receive">Receive</string>
+
+    <string name="choose_files">Choose files</string>
+    <string name="choose_files_hint">More than one is sent as a .tar.gz</string>
+    <string name="choose_folder">Choose a folder</string>
+    <string name="reading_folder">Reading the folder</string>
+    <string name="folder_failed">Can\'t read this folder.</string>
+    <string name="folder_empty">This folder is empty.</string>
+    <string name="remove">Remove</string>
+    <plurals name="file_count">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <string name="password_optional">Password (optional)</string>
+    <string name="password">Password</string>
+    <string name="create_link">Create a link</string>
+    <string name="send_to_channel">Send to a channel</string>
+
+    <string name="scan_qr">Scan a QR code</string>
+    <string name="scan_hint">Point the camera at a le-fi QR code</string>
+    <string name="scan_not_lefi">This isn\'t a le-fi QR code.</string>
+    <string name="scan_no_camera">Allow camera access to scan QR codes.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="channel">Channel name or link</string>
+    <string name="receive_with_link">Create a link to receive</string>
+
+    <string name="connecting">Connecting</string>
+    <string name="creating_link">Creating a link</string>
+    <string name="publishing">Waiting for Cloudflare to make the address available. This can take several minutes.</string>
+    <string name="open_to_download">Open the link to download</string>
+    <string name="open_to_upload">Open the link to upload</string>
+    <string name="retry_waiting">The download was interrupted. The link still works.</string>
+    <string name="share_link">Share link</string>
+    <string name="copy_link">Copy link</string>
+    <string name="qr_description">QR code of %1$s</string>
+    <string name="sending">Sending</string>
+    <string name="receiving">Receiving</string>
+    <string name="progress_of">%1$s of %2$s</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="sent">Sent</string>
+    <string name="received">Saved to Downloads</string>
+    <string name="open">Open</string>
+    <string name="open_failed">No app can open this file.</string>
+    <string name="close">Close</string>
+    <string name="ok">OK</string>
+
+    <string name="password_needed">Enter the password</string>
+    <string name="password_wrong">Wrong password, try again</string>
+
+    <string name="failed">Transfer failed</string>
+    <string name="failed_send_to_sender">This channel is sending a file. Use \"Receive\" to get it.</string>
+    <string name="failed_receive_from_receiver">This channel is waiting for a file. Use \"Send\" to send one.</string>
+    <string name="failed_not_found">No one is on this channel. Check the name, or ask for a new link.</string>
+    <string name="failed_checksum">The file was damaged on the way, so it wasn\'t saved. Ask to send it again.</string>
+    <string name="failed_timeout">Android stopped the transfer, as it limits how long apps can run in the background.</string>
+    <string name="failed_other">The connection failed.</string>
+
+    <string name="notification_channel">Transfers</string>
+    <string name="notification_waiting_send">Waiting for a download</string>
+    <string name="notification_waiting_receive">Waiting for a file</string>
+</resources>

@@ -112,6 +112,7 @@
     var xhr = new XMLHttpRequest();
     xhr.open('POST', '/', true);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-Le-Fi-Filename', encodeURIComponent(file.name));
     xhr.upload.onprogress = function (e) {
       if (e.lengthComputable) {
         progressEl.value = Math.round((e.loaded / e.total) * 100);

@@ -5,10 +5,10 @@
 #
 # Trigger: push a tag matching v* (e.g. `git tag v0.1.0 && git push origin v0.1.0`).
 #
-# create-release runs once and creates the Gitea release, then build runs
-# as a matrix and uploads one asset per platform to it. Splitting these
-# avoids every matrix leg racing to create the same release. android adds
-# the APK.
+# create-release runs once and creates the Gitea release, with the commit
+# messages since the previous tag as its description, then build runs as a
+# matrix and uploads one asset per platform to it. Splitting these avoids
+# every matrix leg racing to create the same release. android adds the APK.
 #
 # Requires a repo-level Actions variable REPO_SERVER_PUBLIC_URL set to
 # this repo's publicly reachable Gitea URL - gitea.server_url isn't used
@@ -35,6 +35,27 @@ jobs:
       release_id: ${{ steps.create.outputs.release_id }}
       version: ${{ steps.create.outputs.version }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The default is a single commit without tags, and the release
+          # notes need the history back to the previous tag.
+          fetch-depth: 0
+
+      # Every commit since the previous tag, newest first: the subject as a
+      # list item with the rest of the message indented under it. The first
+      # tag has no previous one, so it gets the whole history.
+      - name: Collect commit messages
+        run: |
+          set -eo pipefail
+          PREVIOUS=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          echo "collecting commits since ${PREVIOUS:-the beginning}"
+          # Gitea adds the trailers to the message when it merges a PR.
+          git log --no-merges --format='- %s%n%n%w(0,2,2)%b' "${PREVIOUS:+${PREVIOUS}..}${GITHUB_REF_NAME}" \
+            | sed -E '/^ *(Co-authored-by|Co-committed-by|Signed-off-by|Reviewed-on|Reviewed-by): /Id' \
+            | cat -s > /tmp/notes.md
+          cat /tmp/notes.md
+
       - name: Create Gitea release
         id: create
         env:
@@ -56,11 +77,14 @@ jobs:
             RELEASE_ID=$(jq -r .id /tmp/existing.json)
             echo "release ${VERSION} already exists (id=${RELEASE_ID}), reusing it"
           else
+            jq -n --arg version "$VERSION" --rawfile notes /tmp/notes.md \
+              '{tag_name: $version, name: $version, body: $notes, draft: false, prerelease: false}' \
+              > /tmp/release.json
             HTTP_STATUS=$(curl -s -o /tmp/created.json -w "%{http_code}" -X POST \
               -H "Authorization: token ${GITEA_TOKEN}" \
               -H "Content-Type: application/json" \
               "${SERVER}/api/v1/repos/${REPO}/releases" \
-              -d "{\"tag_name\":\"${VERSION}\",\"name\":\"${VERSION}\",\"body\":\"Linux and macOS builds (amd64/arm64).\",\"draft\":false,\"prerelease\":false}")
+              -d @/tmp/release.json)
             if [ "$HTTP_STATUS" -ge 300 ]; then
               echo "release creation failed (HTTP ${HTTP_STATUS}):" >&2
               cat /tmp/created.json >&2

@@ -381,6 +381,8 @@ base64 -w0 le-fi.jks
 only when it's signed with the same key, so without it everyone would have to
 uninstall the app first.
 
+The release description is made of the commit messages since the previous tag.
+
 The darwin builds are unsigned and unnotarized - see the macOS section
 above.
 

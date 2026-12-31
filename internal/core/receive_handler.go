@@ -23,12 +23,21 @@ func uploadFilename(r *http.Request) string {
 	return name
 }
 
-// NewReceiveHandler returns the handler that serves the upload page and
-// takes a single upload, and the channel its result is reported on. open
+// identityHeader says who the file goes to, percent-encoded. The upload page
+// shows it.
+const identityHeader = "X-Le-Fi-Identity"
+
+// NewReceiveHandler returns the handler that takes a single upload, and the
+// channel its result is reported on. identity is shown on the upload page,
+// unless high privacy is on. open
 // gets the name from the sender (unchecked, "" if none was given) and
 // returns where to write the file.
-func NewReceiveHandler(page []byte, open func(name string) (io.Writer, error), password string, prog *Progress) (http.Handler, <-chan XferResult) {
+func NewReceiveHandler(identity string, open func(name string) (io.Writer, error), password string, prog *Progress) (http.Handler, <-chan XferResult) {
 	var receivedOnce atomic.Bool
+	guard := &passwordGuard{password: password}
+	if HighPrivacy() {
+		identity = ""
+	}
 	done := make(chan XferResult, 1)
 
 	mux := http.NewServeMux()
@@ -37,16 +46,13 @@ func NewReceiveHandler(page []byte, open func(name string) (io.Writer, error), p
 
 		// Before receivedOnce is touched: a failed login must leave the
 		// receive exactly as it was.
-		if !checkBasicAuth(w, r, password) {
+		if !guard.check(w, r) {
 			return
 		}
 
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			if r.Method == http.MethodGet {
-				_, _ = w.Write(page)
-			}
+			w.Header().Set(identityHeader, url.PathEscape(identity))
+			_, _ = io.WriteString(w, "this end is waiting for a file, open the link in a browser or send one with PUT\n")
 			return
 		}
 
@@ -86,13 +92,13 @@ func NewReceiveHandler(page []byte, open func(name string) (io.Writer, error), p
 
 		if expected != "" && !strings.EqualFold(expected, computed) {
 			http.Error(w, fmt.Sprintf("checksum mismatch: expected %s, got %s\n", expected, computed), http.StatusUnprocessableEntity)
-			done <- XferResult{Bytes: n, CRCChecked: true, CRCOK: false, Expected: expected, Computed: computed}
+			done <- XferResult{Bytes: n, CRCChecked: true, CRCOK: false, Expected: expected, Computed: computed, closed: connClosed(r)}
 			return
 		}
 
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
-		done <- XferResult{Bytes: n, CRCChecked: expected != "", CRCOK: true, Expected: expected, Computed: computed}
+		done <- XferResult{Bytes: n, CRCChecked: expected != "", CRCOK: true, Expected: expected, Computed: computed, closed: connClosed(r)}
 	})
 
 	return mux, done

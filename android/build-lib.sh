@@ -10,6 +10,8 @@ TARGETS="${1:-android/arm64,android/arm}"
 TOOLS="$PWD/android/build/tools"
 GOBIN="$TOOLS" go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 mkdir -p android/app/libs
+# Android doesn't let apps list network interfaces the way Go does it, so
+# pion uses wlynxg/anet for that, which needs -checklinkname=0.
 PATH="$TOOLS:$PATH" "$TOOLS/gomobile" bind -target "$TARGETS" -androidapi 29 \
-  -javapkg io.github.hitorisensei.lefi.go -trimpath -ldflags="-s -w" \
+  -javapkg io.github.hitorisensei.lefi.go -trimpath -ldflags="-s -w -checklinkname=0" \
   -o android/app/libs/lefi.aar ./mobile

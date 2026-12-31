@@ -24,6 +24,10 @@ type XferResult struct {
 	CRCOK      bool  // meaningful only if CRCChecked
 	Expected   string
 	Computed   string
+
+	// Both are for Session.Drain.
+	received <-chan struct{} // nil when it's us who receive
+	closed   <-chan struct{}
 }
 
 type Progress struct {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -11,36 +12,24 @@ import (
 	"le-fi/internal/core"
 )
 
-// runReceiveServer implements `le-fi > out.bin`: brings up a tunnel, then
-// waits for either a browser (GET, served the upload page) or an upload
-// (POST/PUT, written straight to stdout). Single-shot: closes after one
+// runReceiveServer implements `le-fi > out.bin`: opens a channel, then
+// waits for an upload (POST/PUT, written straight to stdout). Single-shot: closes after one
 // transfer attempt, successful or not.
 //
-// When password is non-empty, both the upload page (GET/HEAD) and the
+// When password is non-empty, both the upload page's check (HEAD) and the
 // upload itself (PUT/POST) need HTTP basic auth with that password (any
 // username). A failed login is only a 401 for that request, so it never
 // uses up the single transfer attempt.
-func runReceiveServer(password string) int {
-	// Keep a working copy of the real stderr for OUR OWN status messages,
-	// then silence the process's stderr so cloudflared's (hardcoded-on)
-	// internal terminal logging doesn't clutter the output.
-	ui, restore := silenceStderrKeepingCopy()
-	defer restore()
-
-	identity := localIdentity()
-	pageBytes, err := core.RenderUploadPage(identity)
-	if err != nil {
-		fmt.Fprintln(ui, "error rendering upload page:", err)
-		return 1
-	}
-
+func runReceiveServer(password string, qr qrMode) int {
+	ui := os.Stderr
 	prog := core.NewProgress("receiving")
-	handler, done := core.NewReceiveHandler(pageBytes, func(string) (io.Writer, error) {
+	handler, done := core.NewReceiveHandler(localIdentity(), func(string) (io.Writer, error) {
 		return os.Stdout, nil
 	}, password, prog)
 
-	sess := startTunnel(ui, handler)
-	if sess == nil {
+	sess, err := core.Open(context.Background(), ui, handler, password)
+	if err != nil {
+		fmt.Fprintln(ui, "error:", err)
 		return 1
 	}
 
@@ -62,7 +51,7 @@ func runReceiveServer(password string) int {
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "If the remote party also has this utility, they can send with:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  le-fi %s < file_to_be_send.bin\n", sess.Channel)
+	fmt.Fprintf(ui, "  le-fi %s%s < file_to_be_send.bin\n", core.ServerFlag(), sess.Channel)
 	fmt.Fprintln(ui)
 	if password != "" {
 		fmt.Fprintln(ui, "Password-protected: they'll be asked for the -p password, any username works.")
@@ -74,14 +63,19 @@ func runReceiveServer(password string) int {
 	fmt.Fprintf(ui, "  %s\n", sess.Channel)
 	fmt.Fprintln(ui)
 
+	// Last, so that nothing scrolls it away in a small terminal.
+	printQR(ui, sess.URL, qr)
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
 	stopSpinner := runSpinner(ui, prog)
 	exitCode := 0
+	var result core.XferResult
 
 	select {
 	case res := <-done:
+		result = res
 		stopSpinner()
 		switch {
 		case res.Err != nil:
@@ -105,7 +99,7 @@ func runReceiveServer(password string) int {
 		}
 	case err := <-sess.Lost:
 		stopSpinner()
-		printFinal(ui, "✗", "31", fmt.Sprintf("tunnel closed after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
+		printFinal(ui, "✗", "31", fmt.Sprintf("connection to the server lost after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
 		sess.Shutdown()
 		return 1
 	case <-sigCh:
@@ -119,6 +113,7 @@ func runReceiveServer(password string) int {
 		return 1
 	}
 
+	_ = drain(sess, result)
 	sess.Shutdown()
 	return exitCode
 }

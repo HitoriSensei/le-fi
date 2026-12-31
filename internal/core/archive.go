@@ -33,6 +33,8 @@ func StreamTarGz(w io.Writer, dir string) error {
 		if err != nil {
 			return err
 		}
+		// The other side has no use for our user name.
+		hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname = 0, 0, "", ""
 		hdr.Name = filepath.ToSlash(rel)
 		if info.IsDir() {
 			hdr.Name += "/"

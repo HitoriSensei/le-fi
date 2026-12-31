@@ -34,7 +34,6 @@ type events struct {
 func newEvents() *events {
 	return &events{make(chan string, 1), make(chan string, 1), make(chan int64, 1), make(chan struct{}, 9), make(chan struct{}, 1)}
 }
-func (e *events) OnPublishing()           {}
 func (e *events) OnReady(_, url string)   { e.ready <- url }
 func (e *events) OnProgress(int64, int64) {}
 func (e *events) OnWaiting()              { e.waiting <- struct{}{} }
@@ -98,17 +97,27 @@ func testFile(t *testing.T, size int) (diskFiles, []byte) {
 
 func channelOf(url string) string { return ParseChannel(url) }
 
+func dial(t *testing.T, url string) *core.Peer {
+	t.Helper()
+	peer, err := core.Connect(context.Background(), channelOf(url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(peer.Close)
+	return peer
+}
+
 func TestSendRetriesAfterDrop(t *testing.T) {
 	files, data := testFile(t, 30<<20)
 	ev := newEvents()
 	Send("zażółć \"1\".bin", false, files, "pw", ev)
 	url := get(t, "link", ev.ready)
 
-	if _, unauthorized, err := core.Probe(context.Background(), url, "bad"); err != nil || !unauthorized {
+	if _, unauthorized, err := dial(t, url).Probe(context.Background(), "bad"); err != nil || !unauthorized {
 		t.Fatalf("wrong password: unauthorized=%v err=%v", unauthorized, err)
 	}
 
-	resp, err := core.Pull(context.Background(), url, "pw")
+	resp, err := dial(t, url).Pull(context.Background(), "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +125,7 @@ func TestSendRetriesAfterDrop(t *testing.T) {
 	resp.Body.Close()
 	get(t, "retry", ev.waiting)
 
-	resp, err = core.Pull(context.Background(), url, "pw")
+	resp, err = dial(t, url).Pull(context.Background(), "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,10 +183,10 @@ func TestReceive(t *testing.T) {
 	ev := newEvents()
 	Receive("Pixel", "pw", sink, ev)
 	url := get(t, "link", ev.ready)
-	if err := core.Push(context.Background(), url, "bad", "", strings.NewReader("x")); err == nil {
+	if err := dial(t, url).Push(context.Background(), "bad", "", strings.NewReader("x")); err == nil {
 		t.Fatal("wrong password was accepted")
 	}
-	if err := core.Push(context.Background(), url, "pw", "../dir/zdjęcie 1.jpg", bytes.NewReader(data)); err != nil {
+	if err := dial(t, url).Push(context.Background(), "pw", "../dir/zdjęcie 1.jpg", bytes.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 	get(t, "done", ev.done)
@@ -211,7 +220,7 @@ func TestConnect(t *testing.T) {
 
 	var received bytes.Buffer
 	var name string
-	recv, _ := core.NewReceiveHandler(nil, func(n string) (io.Writer, error) { name = n; return &received, nil }, "pw", core.NewProgress(""))
+	recv, _ := core.NewReceiveHandler("", func(n string) (io.Writer, error) { name = n; return &received, nil }, "pw", core.NewProgress(""))
 	receiver := httptest.NewServer(recv)
 	defer receiver.Close()
 	send, _ := core.NewSendHandler("a.bin", int64(len(data)), func() (io.ReadCloser, error) {
@@ -272,25 +281,4 @@ func TestCancel(t *testing.T) {
 		t.Errorf("kind = %q", kind)
 	}
 	get(t, "closed", ev.closed)
-}
-
-func TestParseChannel(t *testing.T) {
-	t.Setenv(core.EnvLocalMode, "")
-	for in, want := range map[string]string{
-		"brave-red-fox-one": "brave-red-fox-one",
-		" https://Brave-red-fox-one.trycloudflare.com/ ": "brave-red-fox-one",
-		"brave-red.trycloudflare.com":                    "brave-red",
-		"https://brave-red.trycloudflare.com/x?y":        "brave-red",
-		"https://example.com/":                           "",
-		"https://example.com/.trycloudflare.com":         "",
-		"https://a@evil.com#.trycloudflare.com":          "",
-		"https://brave-red":                              "",
-		"http://brave-red.trycloudflare.com":             "",
-		"evil.com/":                                      "",
-		"":                                               "",
-	} {
-		if got := ParseChannel(in); got != want {
-			t.Errorf("ParseChannel(%q) = %q, want %q", in, got, want)
-		}
-	}
 }

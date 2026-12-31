@@ -341,10 +341,9 @@ func TestReceiveServer_Password(t *testing.T) {
 	expectUnauthorized(t, url, "", "")
 	expectUnauthorized(t, url, "x", "wrong")
 	page := getWithAuth(t, url, "x", "pw")
-	pageBody, _ := io.ReadAll(page.Body)
 	page.Body.Close()
-	if page.StatusCode != http.StatusOK || !strings.Contains(string(pageBody), "<html") {
-		t.Fatalf("expected the upload page with the right password, got HTTP %d", page.StatusCode)
+	if page.StatusCode != http.StatusOK || page.Header.Get("X-Le-Fi-Identity") == "" {
+		t.Fatalf("expected the identity with the right password, got HTTP %d", page.StatusCode)
 	}
 
 	for _, user := range []string{"", "x"} {

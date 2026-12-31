@@ -27,6 +27,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AppSettings.load(this)
         if (savedInstanceState == null) takeShared(intent)
         setContent { LeFiApp(home, shared) }
     }

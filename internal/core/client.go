@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -10,6 +9,10 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
+
+	"le-fi/internal/wire"
 )
 
 // Values of the X-Le-Fi-Role header, which both ends set so that the other
@@ -24,7 +27,7 @@ const (
 // to receive.
 var ErrWrongDirection = errors.New("the other end is going the same direction")
 
-// StatusError is an HTTP error the other end (or Cloudflare) replied with.
+// StatusError is an HTTP error the other end replied with.
 type StatusError struct {
 	Code int
 	Body string
@@ -36,27 +39,28 @@ func (e *StatusError) Error() string {
 
 // Probe asks the other end what it does with a HEAD request, which never
 // starts a transfer. role is "" when it isn't a le-fi that answered.
-func Probe(ctx context.Context, url, password string) (role string, unauthorized bool, err error) {
-	req, err := newRequest(ctx, http.MethodHead, url, password, nil)
+func (p *Peer) Probe(ctx context.Context, password string) (role string, unauthorized bool, err error) {
+	req, err := newRequest(ctx, http.MethodHead, p.url, password, nil)
 	if err != nil {
 		return "", false, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return "", false, err
 	}
 	resp.Body.Close()
+	p.private = resp.Header.Get(wire.PrivacyHeader) != ""
 	return resp.Header.Get(roleHeader), resp.StatusCode == http.StatusUnauthorized, nil
 }
 
 // Pull starts downloading from a remote send-server. The caller reads and
 // closes the response body.
-func Pull(ctx context.Context, url, password string) (*http.Response, error) {
-	req, err := newRequest(ctx, http.MethodGet, url, password, nil)
+func (p *Peer) Pull(ctx context.Context, password string) (*http.Response, error) {
+	req, err := newRequest(ctx, http.MethodGet, p.url, password, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +75,24 @@ func Pull(ctx context.Context, url, password string) (*http.Response, error) {
 	return resp, nil
 }
 
+// Confirm tells the sender that all of the file from Pull has arrived. The
+// sender waits for it before it quits.
+func (p *Peer) Confirm(ctx context.Context, resp *http.Response) {
+	id := resp.Header.Get(wire.TransferHeader)
+	if id == "" || p.conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := newRequest(ctx, http.MethodPost, strings.TrimSuffix(p.url, "/")+wire.ReceivedPath, "", strings.NewReader(id))
+	if err != nil {
+		return
+	}
+	if resp, err := p.client.Do(req); err == nil {
+		resp.Body.Close()
+	}
+}
+
 // ResponseFilename returns the name a send-server gave its file, or "".
 func ResponseFilename(resp *http.Response) string {
 	_, params, err := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
@@ -82,12 +104,12 @@ func ResponseFilename(resp *http.Response) string {
 
 // Push uploads body to a remote receive-server. name is "" when the file
 // has none (piped stdin).
-func Push(ctx context.Context, target, password, name string, body io.Reader) error {
+func (p *Peer) Push(ctx context.Context, password, name string, body io.Reader) error {
 	crcBody := &crcTeeReader{
 		r:   body,
 		crc: crc32.NewIEEE(),
 	}
-	req, err := newRequest(ctx, http.MethodPut, target, password, crcBody)
+	req, err := newRequest(ctx, http.MethodPut, p.url, password, crcBody)
 	if err != nil {
 		return err
 	}
@@ -100,23 +122,7 @@ func Push(ctx context.Context, target, password, name string, body io.Reader) er
 	}
 	req.Trailer = http.Header{crc32TrailerHeader: nil}
 
-	// Force HTTP/1.1: the request carries a trailer (the CRC-32 checksum,
-	// only known once the body's fully read), and some TLS-inspecting
-	// corporate proxies/VPN clients mishandle the HTTP/2 trailer HEADERS
-	// frame that comes after the DATA frames, killing the connection with
-	// an immediate GOAWAY(PROTOCOL_ERROR) before any real response - seen
-	// in the wild on macOS behind such a proxy. HTTP/2 buys nothing here
-	// (a single PUT, no multiplexing), so just avoid the whole class of
-	// bugs: chunked-encoding trailers over HTTP/1.1 are much more widely
-	// supported by middleboxes.
-	client := &http.Client{
-		Timeout: 0,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{NextProtos: []string{"http/1.1"}},
-			TLSNextProto:    map[string]func(string, *tls.Conn) http.RoundTripper{},
-		},
-	}
-	resp, err := client.Do(req)
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -137,13 +143,17 @@ func newRequest(ctx context.Context, method, url, password string, body io.Reade
 	if err != nil {
 		return nil, err
 	}
-	if password != "" {
-		req.SetBasicAuth(BasicAuthUser, password)
-	}
+	authorize(req, password)
 	return req, nil
 }
 
+func authorize(req *http.Request, password string) {
+	if password != "" {
+		req.SetBasicAuth(BasicAuthUser, password)
+	}
+}
+
 func statusError(resp *http.Response) error {
-	body, _ := io.ReadAll(resp.Body)
-	return &StatusError{Code: resp.StatusCode, Body: string(body)}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1000))
+	return &StatusError{Code: resp.StatusCode, Body: wire.Printable(string(body))}
 }

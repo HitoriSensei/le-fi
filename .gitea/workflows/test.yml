@@ -1,7 +1,7 @@
 # Runs the test suite (main_test.go) on every push to main. These are
 # integration tests that build and run the real binary as subprocesses in
-# both sender and receiver roles, entirely over localhost via LEFI_LOCAL -
-# no Cloudflare tunnel, no outbound network access needed.
+# both sender and receiver roles, entirely over localhost, with no outbound
+# network access needed.
 
 name: test
 
@@ -13,8 +13,11 @@ on:
       - "**.go"
       - go.mod
       - go.sum
-      - internal/core/web/**
       - .gitea/workflows/test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:

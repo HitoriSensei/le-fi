@@ -63,7 +63,6 @@ private fun ColumnScope.Running(state: TransferState.Running) {
                 stringResource(if (state.request.channel == null) R.string.creating_link else R.string.connecting),
                 style = MaterialTheme.typography.titleLarge,
             )
-            if (state.publishing) Muted(stringResource(R.string.publishing))
         }
         else -> {
             KeepScreenOn()

@@ -5,10 +5,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"le-fi/internal/core"
 )
+
+// connect connects to a channel, or prints why it can't and returns nil. ctx
+// ends on Ctrl+C, so that done can tell the other end that we're gone.
+func connect(channel string) (peer *core.Peer, ctx context.Context, done func()) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	peer, err := core.Connect(ctx, channel)
+	if err != nil {
+		stop()
+		if errors.Is(err, core.ErrNotFound) {
+			if u, parseErr := url.Parse(channel); parseErr == nil && u.Host != "" {
+				fmt.Fprintf(os.Stderr, "error: this link is for another server. Add --server %s to use it.\n", u.Host)
+				return nil, nil, nil
+			}
+			fmt.Fprintf(os.Stderr, "error: no one is on the channel %q. Check the name, or ask for a new one.\n", channel)
+		} else {
+			fmt.Fprintln(os.Stderr, "error connecting:", err)
+		}
+		return nil, nil, nil
+	}
+	return peer, ctx, func() {
+		peer.Close()
+		stop()
+	}
+}
 
 // runClientReceive implements `le-fi <channel> > out`: a plain GET-pull
 // from a remote send-server. This is also exactly what happens when the
@@ -17,18 +44,22 @@ import (
 // A password-protected sender gets its password sorted out first (see
 // resolvePassword), so a wrong one fails here and the sender stays up.
 func runClientReceive(channel, password string) int {
-	url := core.TargetURL(channel)
+	peer, ctx, done := connect(channel)
+	if peer == nil {
+		return 1
+	}
+	defer done()
 
-	password, ok := resolvePassword(url, password, "sender",
-		fmt.Sprintf("le-fi %s -p <password> > <output file>", channel))
+	password, ok := resolvePassword(ctx, peer, password, "sender",
+		fmt.Sprintf("le-fi %s%s -p <password> > <output file>", core.ServerFlag(), channel))
 	if !ok {
 		return 1
 	}
 
-	resp, err := core.Pull(context.Background(), url, password)
+	resp, err := peer.Pull(ctx, password)
 	if errors.Is(err, core.ErrWrongDirection) {
 		fmt.Fprintln(os.Stderr, "The other end is waiting to RECEIVE a file, not send one.")
-		fmt.Fprintf(os.Stderr, "Did you mean: le-fi %s < <file to send>\n", channel)
+		fmt.Fprintf(os.Stderr, "Did you mean: le-fi %s%s < <file to send>\n", core.ServerFlag(), channel)
 		return 1
 	}
 	if err != nil {
@@ -42,6 +73,7 @@ func runClientReceive(channel, password string) int {
 		fmt.Fprintln(os.Stderr, "error receiving file:", err)
 		return 1
 	}
+	peer.Confirm(ctx, resp)
 	fmt.Fprintf(os.Stderr, "Received %s.\n", formatBytes(n))
 	return 0
 }
@@ -55,19 +87,23 @@ func runClientReceive(channel, password string) int {
 // before the PUT, as a 401 to the PUT itself could come after part of a
 // piped stdin was already read and lost.
 func runClientSend(channel string, body io.Reader, name, password string) int {
-	url := core.TargetURL(channel)
+	peer, ctx, done := connect(channel)
+	if peer == nil {
+		return 1
+	}
+	defer done()
 
-	password, ok := resolvePassword(url, password, "receiver",
-		fmt.Sprintf("le-fi %s -p <password> < <file to send>", channel))
+	password, ok := resolvePassword(ctx, peer, password, "receiver",
+		fmt.Sprintf("le-fi %s%s -p <password> < <file to send>", core.ServerFlag(), channel))
 	if !ok {
 		return 1
 	}
 
-	err := core.Push(context.Background(), url, password, name, body)
+	err := peer.Push(ctx, password, name, body)
 	if errors.Is(err, core.ErrWrongDirection) {
 		fmt.Fprintln(os.Stderr, "The other end is offering to SEND a file, not receive one.")
-		fmt.Fprintf(os.Stderr, "Did you mean: le-fi %s > <output file>\n", channel)
-		fmt.Fprintf(os.Stderr, "...or just open %s in a browser.\n", url)
+		fmt.Fprintf(os.Stderr, "Did you mean: le-fi %s%s > <output file>\n", core.ServerFlag(), channel)
+		fmt.Fprintf(os.Stderr, "...or just open %s in a browser.\n", core.TargetURL(channel))
 		return 1
 	}
 	if err != nil {

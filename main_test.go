@@ -1,6 +1,6 @@
 // Integration tests for le-fi. These build and run the actual compiled
 // binary as subprocesses, using LEFI_LOCAL and LEFI_PORT so everything
-// runs over plain localhost - no Cloudflare tunnel, no outbound network
+// runs over plain localhost - no server, no outbound network
 // access needed.
 //
 // A real pseudo-terminal is attached to whichever stream (stdin for
@@ -187,7 +187,7 @@ func TestHelpFlag(t *testing.T) {
 			t.Fatalf("%s: unexpected error: %v\noutput: %s", flag, err, out)
 		}
 		text := string(out)
-		for _, want := range []string{"USAGE", "ATTRIBUTION", "Apache License"} {
+		for _, want := range []string{"USAGE", "--server", "LEFI_SERVER"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: expected output to contain %q, got:\n%s", flag, want, text)
 			}
@@ -198,37 +198,6 @@ func TestHelpFlag(t *testing.T) {
 // ---------------------------------------------------------------------
 // Pattern A: le-fi > out (receive server)
 // ---------------------------------------------------------------------
-
-func TestReceiveServer_GetServesUploadPage(t *testing.T) {
-	port := freePort(t)
-	var recvStdout bytes.Buffer
-	recv := spawnPtyStdin(t, nil, &recvStdout, localEnv(port)...)
-	defer recv.cleanup()
-	waitForPort(t, port, 5*time.Second)
-
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
-	if err != nil {
-		t.Fatalf("GET failed: %v", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
-	}
-	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
-		t.Errorf("expected text/html, got %q", got)
-	}
-	if got := resp.Header.Get("X-Le-Fi-Role"); got != "receiver" {
-		t.Errorf("expected X-Le-Fi-Role: receiver, got %q", got)
-	}
-	if !strings.Contains(string(body), "Sending to") {
-		t.Errorf("expected upload page to show target identity, got:\n%s", body)
-	}
-	if !strings.Contains(string(body), `id="dropzone"`) {
-		t.Errorf("expected upload page to contain the drop zone element")
-	}
-}
 
 func TestReceiveServer_ChecksumVerified(t *testing.T) {
 	port := freePort(t)
@@ -489,7 +458,7 @@ func TestSendDirectory_TarGz(t *testing.T) {
 		t.Fatalf("failed to create source dir: %v", err)
 	}
 	files := map[string][]byte{
-		"top.txt":     []byte("top level file"),
+		"top.txt":        []byte("top level file"),
 		"sub/nested.bin": randomBytes(t, 5000),
 	}
 	for rel, content := range files {

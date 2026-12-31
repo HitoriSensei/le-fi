@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -11,8 +12,8 @@ import (
 	"le-fi/internal/core"
 )
 
-// runSendServer implements the GET-servable sending modes: brings up a
-// tunnel, waits for a GET, streams the source as the response body.
+// runSendServer implements the GET-servable sending modes: opens a
+// channel, waits for a GET, streams the source as the response body.
 //
 // When retry is true (a real file or directory, both trivially
 // re-readable from the start), a dropped connection leaves the server up
@@ -29,15 +30,14 @@ import (
 // with that password (any username). A request that fails auth gets a 401
 // and is otherwise ignored: it doesn't count as an attempt (so it can't
 // use up piped stdin's single shot) and never ends the send.
-func runSendServer(filename string, size int64, provider core.SourceProvider, retry bool, password string) int {
-	ui, restore := silenceStderrKeepingCopy()
-	defer restore()
-
+func runSendServer(filename string, size int64, provider core.SourceProvider, retry bool, password string, qr qrMode) int {
+	ui := os.Stderr
 	prog := core.NewProgress("sending")
 	handler, done := core.NewSendHandler(filename, size, provider, retry, password, prog)
 
-	sess := startTunnel(ui, handler)
-	if sess == nil {
+	sess, err := core.Open(context.Background(), ui, handler, password)
+	if err != nil {
+		fmt.Fprintln(ui, "error:", err)
 		return 1
 	}
 
@@ -59,7 +59,7 @@ func runSendServer(filename string, size int64, provider core.SourceProvider, re
 	fmt.Fprintln(ui)
 	fmt.Fprintln(ui, "If the remote party also has this utility, they can receive with:")
 	fmt.Fprintln(ui)
-	fmt.Fprintf(ui, "  le-fi %s > %s\n", sess.Channel, filename)
+	fmt.Fprintf(ui, "  le-fi %s%s > %s\n", core.ServerFlag(), sess.Channel, filename)
 	fmt.Fprintln(ui)
 	if password != "" {
 		fmt.Fprintln(ui, "Password-protected: they'll be asked for the -p password, any username works.")
@@ -76,6 +76,9 @@ func runSendServer(filename string, size int64, provider core.SourceProvider, re
 		fmt.Fprintln(ui)
 	}
 
+	// Last, so that nothing scrolls it away in a small terminal.
+	printQR(ui, sess.URL, qr)
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
@@ -86,6 +89,9 @@ loop:
 	for {
 		select {
 		case res := <-done:
+			if res.Err == nil {
+				res.Err = drain(sess, res)
+			}
 			if res.Err != nil {
 				if retry {
 					// Failed mid-transfer (dropped connection etc) - stay
@@ -107,7 +113,7 @@ loop:
 			break loop
 		case err := <-sess.Lost:
 			stopSpinner()
-			printFinal(ui, "✗", "31", fmt.Sprintf("tunnel closed after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
+			printFinal(ui, "✗", "31", fmt.Sprintf("connection to the server lost after %s: %v", formatDuration(time.Since(prog.WaitStart)), err))
 			sess.Shutdown()
 			return 1
 		case <-sigCh:
@@ -131,17 +137,21 @@ loop:
 // stdin isn't seekable, so a dropped connection can't be retried; the
 // tool just reports the failure and exits (see runSendServer's retry
 // parameter).
-func runSendFromStdin(password string) int {
-	filename := fmt.Sprintf("%s-%s.bin", slugify(currentUsername()), time.Now().Format("2006-01-02"))
+func runSendFromStdin(password string, qr qrMode) int {
+	user := slugify(currentUsername())
+	if core.HighPrivacy() {
+		user = "le-fi"
+	}
+	filename := fmt.Sprintf("%s-%s.bin", user, time.Now().Format("2006-01-02"))
 	provider := func() (io.ReadCloser, error) {
 		return io.NopCloser(os.Stdin), nil
 	}
-	return runSendServer(filename, -1, provider, false, password)
+	return runSendServer(filename, -1, provider, false, password, qr)
 }
 
 // runSendFromFile implements `le-fi filetosend` (a real, existing file
 // path, no piping involved).
-func runSendFromFile(path, password string) int {
+func runSendFromFile(path, password string, qr qrMode) int {
 	info, err := os.Stat(path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -152,7 +162,7 @@ func runSendFromFile(path, password string) int {
 	provider := func() (io.ReadCloser, error) {
 		return os.Open(path)
 	}
-	return runSendServer(filename, size, provider, true, password)
+	return runSendServer(filename, size, provider, true, password, qr)
 }
 
 // runSendFromDirectory implements `le-fi directory/`: the directory is
@@ -160,7 +170,7 @@ func runSendFromFile(path, password string) int {
 // format plus gzip both write straight through with no seeking needed,
 // so this works for a directory of any size with nothing buffered to
 // disk or memory) and sent as that single file.
-func runSendFromDirectory(path, password string) int {
+func runSendFromDirectory(path, password string, qr qrMode) int {
 	base := core.DirBaseName(path)
 	filename := base + ".tar.gz"
 
@@ -173,5 +183,13 @@ func runSendFromDirectory(path, password string) int {
 		return pr, nil
 	}
 	// Compressed size isn't known ahead of time - no Content-Length.
-	return runSendServer(filename, -1, provider, true, password)
+	return runSendServer(filename, -1, provider, true, password, qr)
+}
+
+// drain waits until the other side has got the whole file. Ctrl+C ends it
+// too, and also gets to the caller's own signal channel.
+func drain(sess *core.Session, res core.XferResult) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return sess.Drain(ctx, res)
 }

@@ -7,32 +7,48 @@ import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDoc
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TooltipAnchorPosition
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -41,7 +57,9 @@ import androidx.compose.ui.unit.dp
 import io.github.hitorisensei.lefi.PickedFiles
 import io.github.hitorisensei.lefi.R
 import io.github.hitorisensei.lefi.Request
+import io.github.hitorisensei.lefi.AppSettings
 import io.github.hitorisensei.lefi.go.mobile.Mobile
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(model: HomeState, onStart: (Request) -> Unit) {
@@ -69,7 +87,103 @@ fun HomeScreen(model: HomeState, onStart: (Request) -> Unit) {
                 ) { Text(stringResource(if (tab == Tab.SEND) R.string.send else R.string.receive)) }
             }
         }
+        DirectSwitch()
+        ServerButton()
     }
+}
+
+@Composable
+private fun DirectSwitch() {
+    val context = LocalContext.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(AppSettings.allowDirect, role = Role.Switch) { AppSettings.saveAllowDirect(context, it) }
+            .padding(horizontal = 4.dp),
+        Arrangement.spacedBy(16.dp),
+        Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.allow_direct), Modifier.weight(1f, fill = false))
+                DirectInfo()
+            }
+            if (!AppSettings.allowDirect) {
+                Text(
+                    stringResource(R.string.allow_direct_off),
+                    Modifier.padding(bottom = 8.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        Switch(AppSettings.allowDirect, onCheckedChange = null)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DirectInfo() {
+    // Persistent, as otherwise it's gone before it can be read.
+    val state = rememberTooltipState(isPersistent = true)
+    val scope = rememberCoroutineScope()
+    TooltipBox(
+        TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+        tooltip = { PlainTooltip { Text(stringResource(R.string.allow_direct_info)) } },
+        state = state,
+    ) {
+        IconButton({ scope.launch { state.show() } }) {
+            Icon(
+                painterResource(R.drawable.ic_info),
+                stringResource(R.string.more_information),
+                Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ServerButton() {
+    val context = LocalContext.current
+    var ask by rememberSaveable { mutableStateOf(false) }
+    Centered {
+        TextButton(
+            { ask = true },
+            Modifier.heightIn(min = 48.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+        ) { Text(stringResource(R.string.server, AppSettings.server), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+    }
+    if (!ask) return
+
+    var input by rememberSaveable { mutableStateOf(AppSettings.server) }
+    var invalid by rememberSaveable { mutableStateOf(false) }
+    val save = { if (AppSettings.saveServer(context, input)) ask = false else invalid = true }
+    AlertDialog(
+        onDismissRequest = { ask = false },
+        title = { Text(stringResource(R.string.server_title)) },
+        text = {
+            OutlinedTextField(
+                input,
+                { input = it; invalid = false },
+                Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.server_label)) },
+                supportingText = {
+                    Text(
+                        if (invalid) stringResource(R.string.server_invalid)
+                        else stringResource(R.string.server_hint, Mobile.DefaultServer),
+                    )
+                },
+                isError = invalid,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions { save() },
+                shape = RoundedCornerShape(16.dp),
+            )
+        },
+        confirmButton = { Button(save) { Text(stringResource(R.string.save)) } },
+        dismissButton = { PlainButton(stringResource(R.string.cancel), onClick = { ask = false }) },
+    )
 }
 
 @Composable

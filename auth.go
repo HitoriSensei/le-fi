@@ -69,7 +69,7 @@ func promptPassword(prompt string) (string, error) {
 // always try again.
 const maxPasswordPrompts = 3
 
-// resolvePassword probes url with HEAD requests until it's either not
+// resolvePassword probes the other end with HEAD requests until it's either not
 // password-protected or accepts the password, which comes from -p when
 // given and from a terminal prompt otherwise. HEAD never starts a
 // transfer, so wrong passwords cost the other end nothing.
@@ -78,17 +78,25 @@ const maxPasswordPrompts = 3
 // it returns straight away and lets the real request report the wrong
 // direction, rather than asking for a password that's of no use.
 // usage is the command line shown when there's no terminal to ask on.
+// Once the password is fine it moves to a direct connection, if possible.
 // Returns the password to use and false when le-fi should exit with an
 // error (already printed).
-func resolvePassword(url, password, wantRole, usage string) (string, bool) {
+func resolvePassword(ctx context.Context, peer *core.Peer, password, wantRole, usage string) (string, bool) {
 	fromFlag := password != ""
 	for prompts := 0; ; {
-		role, unauthorized, err := core.Probe(context.Background(), url, password)
+		role, unauthorized, err := peer.Probe(ctx, password)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error connecting:", err)
 			return "", false
 		}
-		if !unauthorized || role != wantRole {
+		if role != wantRole {
+			return password, true
+		}
+		if !unauthorized {
+			peer.GoDirect(ctx, password)
+			if os.Getenv("LEFI_DEBUG") != "" {
+				fmt.Fprintln(os.Stderr, "direct connection:", peer.Direct())
+			}
 			return password, true
 		}
 

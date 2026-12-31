@@ -35,8 +35,6 @@ sealed interface TransferState {
         override val request: Request,
         val link: String? = null,
         val channel: String? = null,
-        /** The tunnel is up, but Cloudflare hasn't added its address to DNS yet. */
-        val publishing: Boolean = false,
         /** Null until the first bytes move. */
         val bytes: Long? = null,
         /** Null when unknown. */
@@ -92,7 +90,6 @@ object Transfers {
         val request = pending ?: return false
         pending = null
         Mobile.setTempDir(context.cacheDir.path)
-        Mobile.setDNS(AndroidDns)
         val password = request.password
         val channel = request.channel
         current = when (request) {
@@ -152,8 +149,6 @@ object Transfers {
                 if (mutableState.compareAndSet(old, change(old))) return
             }
         }
-
-        override fun onPublishing() = update { it.copy(publishing = true) }
 
         override fun onReady(channel: String, url: String) = update { it.copy(channel = channel, link = url) }
 

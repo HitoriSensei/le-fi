@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed icons have one color, so the portals stop before the file. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M40.42,36.5A6.5,22 0 1 0 40.42,71.5M67.58,36.5A6.5,22 0 1 1 67.58,71.5"
+        android:strokeWidth="4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M36,40H45L51,46V65A3,3 0 0 1 48,68H36ZM72,40H60A3,3 0 0 0 57,43V65A3,3 0 0 0 60,68H72ZM37.2 63.5V44.5H39.65V63.5ZM49.37 57.75H44.03Q44.03 59.54 44.16 60.29Q44.28 61.05 44.74 61.33Q45.2 61.61 46.28 61.61Q47.48 61.61 49.12 61.4V63.35Q48.53 63.5 47.58 63.6Q46.64 63.7 45.74 63.7Q43.85 63.7 42.97 63.05Q42.08 62.4 41.83 61.06Q41.57 59.72 41.57 57Q41.57 54.27 41.8 52.94Q42.03 51.61 42.89 50.93Q43.75 50.25 45.64 50.25Q47.43 50.25 48.21 50.88Q48.99 51.51 49.18 52.8Q49.37 54.09 49.37 56.98ZM44.03 55.98H47.07V55.75Q47.07 54.17 46.96 53.48Q46.84 52.79 46.55 52.57Q46.25 52.35 45.61 52.35Q44.87 52.35 44.56 52.59Q44.26 52.84 44.16 53.55Q44.05 54.27 44.03 55.98ZM62.44 52.56H61.06V50.46H62.44V49.05Q62.44 46.93 62.78 46Q63.13 45.06 63.99 44.78Q64.84 44.5 66.76 44.5V46.37Q65.92 46.37 65.54 46.51Q65.17 46.65 65.03 47.07Q64.89 47.49 64.89 48.46V50.46H66.76V52.56H64.89V63.5H62.44ZM68.29 47.08V44.5H70.8V47.08ZM68.32 63.5V50.46H70.77V63.5Z"
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd" />
+</vector>

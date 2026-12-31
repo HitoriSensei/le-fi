@@ -1,11 +1,9 @@
 # le-fi
 
-Sends or receives a file (or a directory) across NATs using a Cloudflare
-Quick Tunnel, without the `cloudflared` binary installed anywhere.
-Imports cloudflared's own Go packages directly and drives them in-process
-(`cli.App.RunContext(...)`) instead of shelling out to a separate
-executable. The receiving end also serves a small browser drop-zone UI
-for people with no tooling installed.
+Sends or receives a file (or a directory) between two devices, also when
+both are behind NAT. The data goes directly from one to the other whenever
+their networks allow it, and through a le-fi server when they don't. The
+other side can use a browser, curl or wget, so only one of them needs le-fi.
 
 ## Installing
 
@@ -53,26 +51,11 @@ binary with no libc dependency.
 Requires Go 1.26+ (or just a modern Go with `GOTOOLCHAIN=auto`, the
 default since Go 1.21 — it'll fetch 1.26 for you automatically).
 
-The first build will download a sizeable dependency tree (cloudflared
-pulls in quic-go, grpc, OpenTelemetry, Sentry, etc.) — that's a one-time
-cost, cached afterward by the Go module cache.
-
-### Why the `replace` lines in go.mod matter
-
-cloudflared's own `go.mod` carries four `replace` directives — most
-importantly a Cloudflare-maintained fork of `urfave/cli` and a fork of
-`quic-go`. **Go does not propagate a dependency's `replace` directives to
-downstream modules that import it.** Without mirroring them here, the
-build fails with `undefined: altsrc.ApplyInputSource` (found this the
-hard way). The four lines are already in this
-`go.mod` — if the cloudflared version is ever bumped, the
-[cloudflared's go.mod](https://github.com/cloudflare/cloudflared/blob/master/go.mod) needs to be checked for change in those lines.
-
 ## Usage
 
 Run `./le-fi -h` (or `--help`) any time for this from the binary itself.
 Running it bare with no arguments and nothing piped either way also shows
-this help instead of silently opening a real tunnel.
+this help instead of silently opening a channel.
 
 ### Receive a file
 
@@ -157,6 +140,29 @@ When there's no terminal to ask on and no `-p`, or the password is wrong,
 the send command fails before reading anything from the file or stdin, and
 the receiver keeps waiting.
 
+### QR code
+
+le-fi also shows the link as a QR code, which the [Android app](#android-app)
+or any phone camera can scan. It uses the best way your terminal supports: an
+image, then block characters, then plain ASCII, and skips the code when it
+wouldn't fit in the window.
+
+You can choose it yourself with `--qr`, or with the `LEFI_QR` environment
+variable (`--qr` wins when both are given):
+
+```bash
+le-fi file_to_send.bin --qr none
+LEFI_QR=utf8 le-fi > out.bin
+```
+
+- `auto` - the best one the terminal supports (default)
+- `kitty` - an image, with the kitty graphics protocol
+- `iterm` - an image, with iTerm2 inline images
+- `sixel` - an image, with sixel
+- `utf8` - block characters
+- `ascii` - plain characters
+- `none` - no QR code
+
 ### Talk to a channel you already have
 
 ```bash
@@ -172,11 +178,74 @@ both ends set) and tells you the fix instead of failing silently:
 ```
 The other end is offering to SEND a file, not receive one.
 Did you mean: le-fi <channel-name> > out.bin
-...or just open https://<channel-name>.trycloudflare.com in a browser.
+...or just open https://le-fi.petedoes.it/<channel-name> in a browser.
 ```
 
-The tool exits automatically once a transfer is fully resolved, and tears
-down the tunnel cleanly (no lingering processes).
+The channel name can also be the whole link. The tool exits automatically
+once a transfer is fully resolved, and closes the channel.
+
+### Use another server
+
+The links point to `le-fi.petedoes.it` by default. `--server`, or the
+`LEFI_SERVER` environment variable, changes that to
+[your own server](https://git.petedoes.it/Hitori/le-fi-server) (`--server` wins when both are given):
+
+```bash
+le-fi file_to_send.bin --server le-fi.example.com
+LEFI_SERVER=le-fi.example.com le-fi > out.bin
+```
+
+Both sides need the same server. Browsers, curl and wget get it from the
+link.
+
+### Privacy
+
+By default the other side can find out your IP addresses, as that's how the
+devices connect directly, and sees your username and computer name (the
+device's name on Android) when you're receiving. `--private`, or
+`LEFI_PRIVATE=1`, hides all of that:
+
+```bash
+le-fi file_to_send.bin --private
+LEFI_PRIVATE=1 le-fi > out.bin
+```
+
+The devices don't exchange addresses then, STUN servers and the router aren't
+asked for anything, and all data goes through the server. It's enough that
+one side does it. In the app and on the web page, turn "Allow direct
+connections" off. The page connects as soon as a link is opened, so do it at
+the server's address first (the browser remembers it).
+
+**Note:** the server can read what goes through it, so this hides you
+from the other side, not from the server. Encrypt the file first if you don't
+trust the server.
+
+## How the devices connect
+
+The device that opens a channel stays connected to the server over HTTPS,
+which gives the channel its link. When someone opens it (and gives the
+password, if there's one), the two devices exchange their addresses through
+the server and try to connect directly with
+WebRTC: in the local network, over IPv6, through both NATs (their public
+addresses come from STUN), and through a port that the router forwards with
+UPnP or NAT-PMP. If nothing works in 7s, the transfer goes through the
+server.
+
+- Browsers connect directly too, with the page that the link opens.
+- curl and wget can't do WebRTC, so their transfers always go through the
+  server.
+- A direct connection isn't possible when a network blocks UDP, or when both
+  sides are behind NATs that use a different port for each destination
+  (symmetric NAT, common in mobile networks) and no port can be forwarded.
+- The two devices learn each other's IP addresses: the public ones, the local
+  ones, and those of a VPN and outside of it, as every network interface is
+  tried. Browsers hide the local ones. See [Privacy](#privacy).
+- STUN servers see the IP address of everyone who tries a direct connection.
+- Every connection is encrypted, but what goes through the server can be read
+  by whoever runs it. They also could get in the middle of a direct
+  connection, as the server is what introduces the devices to each other. If
+  you don't trust the server, encrypt the file first, e.g.
+  `age -r <key> file | le-fi`.
 
 ## Android app
 
@@ -196,6 +265,9 @@ Downloads.
 "Send to a channel" sends to someone who is already waiting with
 `le-fi > out.bin`.
 
+"Allow direct connections" and "Server" are at the bottom of the screen.
+Turning the first one off works like `--private`, the other is `--server`.
+
 Transfers keep running with the app in the background, one at a time.
 Android 15 and newer limits this to 6h a day.
 
@@ -206,13 +278,24 @@ go test ./...
 ```
 
 Two env vars, for tests and local debugging - not for real transfers,
-since they skip the tunnel entirely:
+since they skip the server entirely:
 
-- `LEFI_LOCAL=1` — skip Cloudflare, talk plain HTTP over localhost. The
+- `LEFI_LOCAL=1` - talk plain HTTP over localhost. The
   sender's positional argument becomes `host:port` instead of a channel
   name (e.g. `le-fi 127.0.0.1:9000 < file`).
-- `LEFI_PORT=<port>` — receiver binds this exact port instead of a random
+- `LEFI_PORT=<port>` - receiver binds this exact port instead of a random
   one.
+
+`LEFI_DEBUG=1` makes le-fi print whether it got a direct connection to the
+channel it connects to.
+
+The tests have a small server of their own. `LEFI_TEST_SERVER` runs them
+with a real [le-fi-server](https://git.petedoes.it/Hitori/le-fi-server):
+
+```bash
+(cd ../le-fi-server && go build)
+LEFI_TEST_SERVER=$PWD/../le-fi-server/le-fi-server go test ./internal/core
+```
 
 Tests spawn the real binary as a subprocess with a genuine pseudo-terminal
 attached to whichever stream needs to look interactive (stdin for
@@ -298,22 +381,14 @@ base64 -w0 le-fi.jks
 only when it's signed with the same key, so without it everyone would have to
 uninstall the app first.
 
-The build step downloads Go 1.26 directly (cloudflared's go.mod requires
-it) and caches `~/go/pkg/mod` / `~/.cache/go-build` per platform via
-`actions/cache@v5` keyed on `go.sum`, since cloudflared pulls in a sizeable
-transitive dependency tree (quic-go, grpc, OpenTelemetry, Sentry, etc.)
-that's slow to re-fetch from scratch on every run.
-
-The darwin builds are unsigned and unnotarized — see the macOS section
+The darwin builds are unsigned and unnotarized - see the macOS section
 above.
 
-Windows isn't built yet — the stderr-silencing trick (see below) currently
-relies on `golang.org/x/sys/unix`, which needs a Unix-style equivalent
-worked out for Windows before that target can be added.
+Windows isn't built yet.
 
 ## Telemetry
 
-None, by design.
+None, by design. The server logs only how much data went through it.
 
 ## Notes / limitations
 
@@ -324,20 +399,15 @@ None, by design.
   is buffered, so there's nothing left to retry from once a drop happens.
   Run it again for another transfer either way (new random channel name
   each time).
-- No auth on the endpoint while the tunnel is up unless `-p` is used, so
+- No auth on the endpoint while the channel is open unless `-p` is used, so
   anyone who learns the URL before the transfer finishes could push data
   to it, or pull the file that's being sent. Fine for a
   quick ad-hoc handoff between two parties who already know the address,
   not something to leave running unattended.
 - The `-p` password is a command line argument, so other users on the
   same machine can see it in `ps` while le-fi runs.
-- The link is printed once its address exists in DNS. Cloudflare can take
-  minutes to add it, and a restart gets a new address and starts the wait
-  over.
-- IPv4 only, Unix-only (uses `golang.org/x/sys/unix.Dup2` to silence
-  cloudflared's hardcoded-on console logging while keeping the tool's own
-  status output clean — no Windows equivalent wired up yet). Note this had
-  to be `x/sys/unix` rather than the standard `syscall` package: the plain
-  `syscall.Dup2` doesn't exist on `linux/arm64` — that syscall table only
-  has `dup3`, not `dup2` — which broke the arm64 cross-build until switched
-  over; `x/sys/unix` abstracts over that difference.
+- When the connection to the server drops, le-fi gets the same channel back
+  for up to 5 minutes. A direct transfer that's already running isn't
+  affected.
+- Safari on iOS and private windows can keep a download in memory until it's
+  complete, so very large files can fail there.

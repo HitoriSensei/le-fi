@@ -30,9 +30,19 @@
     <string name="channel">Channel name or link</string>
     <string name="receive_with_link">Create a link to receive</string>
 
+    <string name="allow_direct">Allow direct connections</string>
+    <string name="allow_direct_info">This may expose your public and internal IP address to the target device and the server.</string>
+    <string name="allow_direct_off">Files will go through the server, so make sure you trust it.</string>
+    <string name="more_information">More information</string>
+    <string name="server">Server: %1$s</string>
+    <string name="server_title">Server</string>
+    <string name="server_label">Address</string>
+    <string name="server_hint">Default: %1$s</string>
+    <string name="server_invalid">This isn\'t a server address.</string>
+    <string name="save">Save</string>
+
     <string name="connecting">Connecting</string>
     <string name="creating_link">Creating a link</string>
-    <string name="publishing">Waiting for Cloudflare to make the address available. This can take several minutes.</string>
     <string name="open_to_download">Open the link to download</string>
     <string name="open_to_upload">Open the link to upload</string>
     <string name="retry_waiting">The download was interrupted. The link still works.</string>

@@ -33,7 +33,7 @@ import java.net.URI
 import java.util.Base64
 import kotlin.random.Random
 
-/** Runs whole transfers through the screens, with LEFI_LOCAL instead of a tunnel. */
+/** Runs whole transfers through the screens, with LEFI_LOCAL instead of a server. */
 @RunWith(AndroidJUnit4::class)
 class TransferTest {
     @get:Rule

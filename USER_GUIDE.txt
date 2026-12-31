@@ -1,9 +1,10 @@
 le-fi - send or receive a file, anywhere
 ========================================
 
-le-fi sends a file (or a folder) directly between two computers, in
-either direction, even behind NAT or a firewall. No account, no
-signup, no cloud storage in the middle. Sending a file copies it -
+le-fi sends a file (or a folder) between two computers, in either
+direction, even behind NAT or a firewall. It goes directly from one to
+the other whenever their networks allow it. No account, no signup, no
+cloud storage in the middle. Sending a file copies it -
 nothing is deleted or moved on your end.
 
 The other person doesn't need to install anything: a browser is
@@ -74,11 +75,33 @@ le-fi, it asks for the password, or they can give it with -p:
        ./le-fi <channel-name> -p some-password > myfile.zip
 
 
+QR CODE
+-------
+
+le-fi also shows the link as a QR code, so a phone can just scan it.
+If you don't want it, add --qr none, or set LEFI_QR=none to turn it
+off for good. "./le-fi -h" lists the other ways to show it, in case
+your terminal gets it wrong.
+
+
 IS THIS SAFE?
 -------------
 
-The connection is HTTPS-encrypted end to end. If both sides are using
-le-fi, it also checksums the transfer and flags any mismatch.
+The connection is always encrypted. When the two computers can't reach
+each other directly, the file goes through the le-fi server, and
+whoever runs the server could read it. The same goes for curl and
+wget, which always use the server. Nothing is stored there. If that's
+a problem, encrypt the file before you send it.
+
+A direct connection shows the two sides each other's IP address. To
+hide yours, along with your user and computer name, add --private:
+
+       ./le-fi myfile.zip --private
+
+The file goes through the server then.
+
+If both sides are using le-fi, it also checksums the transfer and
+flags any mismatch.
 
 The one real thing to know: the URL le-fi prints works for anyone who
 has it, for as long as the transfer window stays open (usually well
@@ -89,21 +112,22 @@ early.
 Using -p puts a password on top of that, so the link alone isn't
 enough to download or upload the file.
 
-No accounts, no phoning home, no crash reports or usage stats sent
-anywhere - confirmed by watching every network connection le-fi
-makes, not just assumed.
+No accounts, no crash reports or usage stats.
 
 
 WHAT'S ACTUALLY HAPPENING
 --------------------------
 
-le-fi uses Cloudflare's Quick Tunnel feature, the same one Cloudflare
-gives away for free through their own cloudflared tool - built in
-here directly, so there's nothing extra to install.
+le-fi connects to a le-fi server, https://le-fi.petedoes.it, which
+gives each transfer a fresh, random link
+(https://le-fi.petedoes.it/some-random-words). When someone opens it,
+the server helps the two computers find each other, and they connect
+directly. If that doesn't work within a few seconds, the server passes
+the data on.
 
-Each transfer gets a fresh, random, disposable URL
-(https://some-random-words.trycloudflare.com), unrelated to any
-account and discarded after use.
+To use a different server, add --server <address>, or set LEFI_SERVER.
+Both sides need the same one. How to run your own is in the README at
+https://github.com/HitoriSensei/le-fi
 
 
 ON MACOS
@@ -132,9 +156,8 @@ quarantine flag macOS put on it:
 IF SOMETHING GOES WRONG
 ------------------------
 
-- First connection attempt fails outright? Wait a few seconds and
-  retry - a freshly created address takes a moment to propagate
-  across Cloudflare's network.
+- "No one is on the channel"? The other side has stopped le-fi, or is
+  using another server.
 
 - Got the direction backwards (pushed to something waiting to send,
   or the reverse)? le-fi detects it and prints the fix.

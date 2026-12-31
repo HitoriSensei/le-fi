@@ -1,11 +1,16 @@
 package core
 
 import (
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
+
+	"le-fi/internal/wire"
 )
 
 // SourceProvider opens a fresh, from-the-start reader over whatever's
@@ -14,6 +19,30 @@ import (
 // source. When retry is disabled (piped stdin), it's only ever called
 // once - see NewSendHandler's "retry" parameter.
 type SourceProvider func() (io.ReadCloser, error)
+
+// transfers are the ones waiting for the other side to say it got the file.
+type transfers struct {
+	mu  sync.Mutex
+	ids map[string]chan struct{}
+}
+
+func (t *transfers) add() (string, <-chan struct{}) {
+	id, confirmed := rand.Text(), make(chan struct{})
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ids[id] = confirmed
+	return id, confirmed
+}
+
+func (t *transfers) confirm(_ http.ResponseWriter, r *http.Request) {
+	id, _ := io.ReadAll(io.LimitReader(r.Body, 100))
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if confirmed, ok := t.ids[string(id)]; ok {
+		close(confirmed)
+		delete(t.ids, string(id))
+	}
+}
 
 // NewSendHandler returns the handler that serves the source to whoever
 // GETs it, and the channel each attempt's result is reported on. A failed
@@ -26,7 +55,10 @@ func NewSendHandler(filename string, size int64, provider SourceProvider, retry 
 	done := make(chan XferResult, 1)
 	var attempted atomic.Bool
 
+	guard := &passwordGuard{password: password}
+	received := transfers{ids: map[string]chan struct{}{}}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+wire.ReceivedPath, received.confirm)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Le-Fi-Role", "sender")
 
@@ -40,12 +72,13 @@ func NewSendHandler(filename string, size int64, provider SourceProvider, retry 
 		}
 		// Before anything below touches the transfer state: a failed
 		// login must leave the send exactly as it was.
-		if !checkBasicAuth(w, r, password) {
+		if !guard.check(w, r) {
 			return
 		}
 
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+		w.Header().Set(filenameHeader, url.PathEscape(filename))
 		if size >= 0 {
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		}
@@ -62,6 +95,9 @@ func NewSendHandler(filename string, size int64, provider SourceProvider, retry 
 			return
 		}
 
+		id, confirmed := received.add()
+		w.Header().Set(wire.TransferHeader, id)
+
 		src, err := provider()
 		if err != nil {
 			http.Error(w, "error opening source\n", http.StatusInternalServerError)
@@ -72,7 +108,7 @@ func NewSendHandler(filename string, size int64, provider SourceProvider, retry 
 		prog.markActive()
 		counted := &countingWriter{w: w, p: prog}
 		n, err := io.Copy(counted, src)
-		done <- XferResult{Bytes: n, Err: err}
+		done <- XferResult{Bytes: n, Err: err, received: confirmed, closed: connClosed(r)}
 	})
 
 	return mux, done
